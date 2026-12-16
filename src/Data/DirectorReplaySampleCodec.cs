@@ -56,12 +56,11 @@ internal static class DirectorReplaySampleCodec
             (double x, double y) => BitConverter.DoubleToInt64Bits(x) == BitConverter.DoubleToInt64Bits(y),
             (float x, float y) => BitConverter.SingleToInt32Bits(x) == BitConverter.SingleToInt32Bits(y),
             (byte[] x, byte[] y) => x.AsSpan().SequenceEqual(y),
-            (List<byte[]> x, List<byte[]> y) => x.Count == y.Count && x.SequenceEqual(y, ByteArrayComparer.Instance),
-            (List<string> x, List<string> y) => x.SequenceEqual(y),
+            (List<byte[]> x, List<byte[]> y) => ByteListsEqual(x, y),
+            (List<string> x, List<string> y) => StringListsEqual(x, y),
             (List<DirectorReplayAnimationSample> x, List<DirectorReplayAnimationSample> y) => AnimationsEqual(x, y),
-            (Dictionary<string, float> x, Dictionary<string, float> y) =>
-                x.Count == y.Count && x.Zip(y).All(pair => pair.First.Key == pair.Second.Key && Equal(pair.First.Value, pair.Second.Value)),
-            (Dictionary<string, int> x, Dictionary<string, int> y) => x.SequenceEqual(y),
+            (Dictionary<string, float> x, Dictionary<string, float> y) => FloatDictionariesEqual(x, y),
+            (Dictionary<string, int> x, Dictionary<string, int> y) => IntDictionariesEqual(x, y),
             _ => Equals(a, b)
         };
     }
@@ -79,11 +78,41 @@ internal static class DirectorReplaySampleCodec
         return true;
     }
 
-    private sealed class ByteArrayComparer : IEqualityComparer<byte[]>
+    private static bool ByteListsEqual(List<byte[]> left, List<byte[]> right)
     {
-        internal static readonly ByteArrayComparer Instance = new();
-        public bool Equals(byte[]? x, byte[]? y) => ReferenceEquals(x, y) || x != null && y != null && x.AsSpan().SequenceEqual(y);
-        public int GetHashCode(byte[] obj) => obj.Length;
+        if (left.Count != right.Count) return false;
+        for (int i = 0; i < left.Count; i++)
+            if (!ReferenceEquals(left[i], right[i]) && (left[i] is null || right[i] is null || !left[i].AsSpan().SequenceEqual(right[i]))) return false;
+        return true;
+    }
+
+    private static bool StringListsEqual(List<string> left, List<string> right)
+    {
+        if (left.Count != right.Count) return false;
+        for (int i = 0; i < left.Count; i++)
+            if (!string.Equals(left[i], right[i], StringComparison.Ordinal)) return false;
+        return true;
+    }
+
+    // Preserve enumeration order and bitwise float comparisons from the original codec.
+    private static bool FloatDictionariesEqual(Dictionary<string, float> left, Dictionary<string, float> right)
+    {
+        if (left.Count != right.Count) return false;
+        using var a = left.GetEnumerator();
+        using var b = right.GetEnumerator();
+        while (a.MoveNext() && b.MoveNext())
+            if (a.Current.Key != b.Current.Key || BitConverter.SingleToInt32Bits(a.Current.Value) != BitConverter.SingleToInt32Bits(b.Current.Value)) return false;
+        return true;
+    }
+
+    private static bool IntDictionariesEqual(Dictionary<string, int> left, Dictionary<string, int> right)
+    {
+        if (left.Count != right.Count) return false;
+        using var a = left.GetEnumerator();
+        using var b = right.GetEnumerator();
+        while (a.MoveNext() && b.MoveNext())
+            if (a.Current.Key != b.Current.Key || a.Current.Value != b.Current.Value) return false;
+        return true;
     }
 
     internal static DirectorReplayActorSample[] Read(Stream stream, double[] times)

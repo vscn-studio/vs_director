@@ -5,6 +5,7 @@ internal static class ReplayPagingChecks
     internal static void Run()
     {
         CheckDefaultPoseEncoding();
+        CheckCollectionPoseEncoding();
         string folder = Path.Combine(Path.GetTempPath(), "director-paging-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         try
@@ -55,6 +56,32 @@ internal static class ReplayPagingChecks
             Require(DirectorReplayPages.TryOpen(path) is null, "Stale page cache was accepted.");
         }
         finally { Directory.Delete(folder, true); }
+    }
+
+    private static void CheckCollectionPoseEncoding()
+    {
+        var first = new DirectorReplayActorSample
+        {
+            EquipmentItems = [[1, 2], []], Animations = ["walk"],
+            AnimationStates = [new() { Code = "walk", ElementWeights = new() { ["a"] = 0f, ["b"] = 1f },
+                ElementBlendModes = new() { ["a"] = 1, ["b"] = 2 } }]
+        };
+        var same = first.DeepClone();
+        var changed = same.DeepClone();
+        changed.EquipmentItems[0][1] = 3;
+        changed.AnimationStates[0].ElementWeights["a"] = -0f;
+        changed.AnimationStates[0].ElementBlendModes = new() { ["b"] = 2, ["a"] = 1 };
+        using var stream = new MemoryStream();
+        DirectorReplaySampleCodec.Write(stream, [first, same, changed]);
+        using var json = System.Text.Json.JsonDocument.Parse(stream.ToArray());
+        Require(json.RootElement[1].GetRawText() == "{}", "Identical collections were encoded again.");
+        Require(json.RootElement[2].TryGetProperty("EquipmentItems", out _)
+            && json.RootElement[2].TryGetProperty("AnimationStates", out _), "Collection changes were omitted.");
+        stream.Position = 0;
+        var decoded = DirectorReplaySampleCodec.Read(stream, [0, 1, 2]);
+        Require(decoded[2].EquipmentItems[0][1] == 3
+            && BitConverter.SingleToInt32Bits(decoded[2].AnimationStates[0].ElementWeights["a"]) == BitConverter.SingleToInt32Bits(-0f)
+            && decoded[2].AnimationStates[0].ElementBlendModes.Keys.SequenceEqual(new[] { "b", "a" }), "Collection round trip differs.");
     }
 
     private static void CheckDefaultPoseEncoding()
