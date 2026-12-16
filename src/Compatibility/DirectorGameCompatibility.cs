@@ -7,8 +7,7 @@ using Vintagestory.API.Datastructures;
 
 namespace VSDirector.Compatibility;
 
-// Keep version-dependent member signatures out of the mod's IL so the same
-// assembly can run on both 1.22 and 1.23. Resolve delegates once, not per frame.
+// Compatibility helpers for the supported Vintage Story 1.22.3 and 1.22.7 APIs.
 internal static class DirectorGameCompatibility
 {
     private static readonly System.Func<IWorldChunk, IEnumerable<BlockEntity>> ChunkEntities = CreateChunkEntities();
@@ -37,7 +36,6 @@ internal static class DirectorGameCompatibility
         return Expression.Lambda<Action<T, TValue>>(Expression.Assign(member, Expression.Convert(value, member.Type)), instance, value).Compile();
     }
 
-    private static readonly Type? SpanReader = typeof(TreeAttribute).Assembly.GetType("Vintagestory.API.Datastructures.BinarySpanReader");
     private static readonly Action<TreeAttribute, byte[]> ReadTree = CreateReader<Action<TreeAttribute, byte[]>>(typeof(TreeAttribute));
     private static readonly Action<Entity, byte[], bool> ReadEntity = CreateReader<Action<Entity, byte[], bool>>(typeof(Entity), typeof(bool));
     private static readonly Action<IParticlePropertiesProvider, byte[], IWorldAccessor> ReadParticles
@@ -60,9 +58,7 @@ internal static class DirectorGameCompatibility
     internal static void ParticleState(IParticlePropertiesProvider provider, byte[] data, IWorldAccessor world)
         => ReadParticles(provider, data, world);
 
-    // 1.23 uses a ref struct reader which cannot be boxed or passed to
-    // MethodInfo.Invoke. Emit a typed call with a local reader. 1.22 uses a
-    // disposable BinaryReader over exactly the same bounded byte payload.
+    // The supported 1.22 APIs consume a BinaryReader over the bounded payload.
     private static TDelegate CreateReader<TDelegate>(Type target, Type? extra = null, bool constructor = false, bool staticFactory = false)
         where TDelegate : Delegate
     {
@@ -72,28 +68,19 @@ internal static class DirectorGameCompatibility
         var il = dynamic.GetILGenerator();
         bool returnsValue = constructor || staticFactory;
         int dataIndex = returnsValue ? 0 : 1;
-        Type readerType = SpanReader ?? typeof(BinaryReader);
+        Type readerType = typeof(BinaryReader);
         var reader = il.DeclareLocal(readerType);
         var result = returnsValue ? il.DeclareLocal(target) : null;
         il.Emit(OpCodes.Ldarg, dataIndex);
-        if (SpanReader is not null)
-        {
-            il.Emit(OpCodes.Newobj, typeof(ReadOnlySpan<byte>).GetConstructor([typeof(byte[])])!);
-            il.Emit(OpCodes.Newobj, SpanReader.GetConstructor([typeof(ReadOnlySpan<byte>)])!);
-        }
-        else
-        {
-            il.Emit(OpCodes.Ldc_I4_0);
-            il.Emit(OpCodes.Newobj, typeof(MemoryStream).GetConstructor([typeof(byte[]), typeof(bool)])!);
-            il.Emit(OpCodes.Newobj, typeof(BinaryReader).GetConstructor([typeof(Stream)])!);
-        }
+        il.Emit(OpCodes.Ldc_I4_0);
+        il.Emit(OpCodes.Newobj, typeof(MemoryStream).GetConstructor([typeof(byte[]), typeof(bool)])!);
+        il.Emit(OpCodes.Newobj, typeof(BinaryReader).GetConstructor([typeof(Stream)])!);
         il.Emit(OpCodes.Stloc, reader);
-        if (SpanReader is null) il.BeginExceptionBlock();
+        il.BeginExceptionBlock();
         if (!returnsValue) il.Emit(OpCodes.Ldarg_0);
-        il.Emit(SpanReader is null ? OpCodes.Ldloc : OpCodes.Ldloca, reader);
+        il.Emit(OpCodes.Ldloc, reader);
         if (extra is not null) il.Emit(OpCodes.Ldarg, dataIndex + 1);
-        Type parameter = SpanReader is null ? readerType : readerType.MakeByRefType();
-        Type[] parameters = extra is null ? [parameter] : [parameter, extra];
+        Type[] parameters = extra is null ? [readerType] : [readerType, extra];
         if (constructor)
         {
             il.Emit(OpCodes.Newobj, target.GetConstructor(parameters)
@@ -103,13 +90,10 @@ internal static class DirectorGameCompatibility
             il.Emit(staticFactory ? OpCodes.Call : OpCodes.Callvirt, target.GetMethod("FromBytes", parameters)
                 ?? throw new MissingMethodException(target.FullName, "FromBytes"));
         if (returnsValue) il.Emit(OpCodes.Stloc, result!);
-        if (SpanReader is null)
-        {
-            il.BeginFinallyBlock();
-            il.Emit(OpCodes.Ldloc, reader);
-            il.Emit(OpCodes.Callvirt, typeof(IDisposable).GetMethod(nameof(IDisposable.Dispose))!);
-            il.EndExceptionBlock();
-        }
+        il.BeginFinallyBlock();
+        il.Emit(OpCodes.Ldloc, reader);
+        il.Emit(OpCodes.Callvirt, typeof(IDisposable).GetMethod(nameof(IDisposable.Dispose))!);
+        il.EndExceptionBlock();
         if (returnsValue) il.Emit(OpCodes.Ldloc, result!);
         il.Emit(OpCodes.Ret);
         return dynamic.CreateDelegate<TDelegate>();

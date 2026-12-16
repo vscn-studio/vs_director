@@ -35,30 +35,25 @@ internal static class DirectorClientCompatibilityChecks
         try
         {
             // Half-size viewport at (200,100): its center must pick the center
-            // of the original frame for either native method signature.
+            // of the original frame using the supported 1.22 API signature.
             AccessTools.Method(runtime, "Configure").Invoke(null, [new object(), api, 200, 100, 800, 450, false]);
-            foreach (bool explicitCoordinates in new[] { false, true })
-            {
-                game.MouseCurrentX = explicitCoordinates ? 17 : 600;
-                game.MouseCurrentY = explicitCoordinates ? 29 : 325;
-                object[] nativeArgs = explicitCoordinates ? [game, 600, 325] : [game];
-                object?[] args = [game, nativeArgs, null];
-                AccessTools.Method(patch, "Prefix").Invoke(null, args);
-                if (explicitCoordinates
-                    ? (int)nativeArgs[1] != 800 || (int)nativeArgs[2] != 450 || game.MouseCurrentX != 17 || game.MouseCurrentY != 29
-                    : game.MouseCurrentX != 800 || game.MouseCurrentY != 450)
-                    throw new Exception("Docked viewport picking did not map the native pointer source.");
-                AccessTools.Method(patch, "Postfix").Invoke(null, [game, args[2]]);
-                if (game.MouseCurrentX != (explicitCoordinates ? 17 : 600) || game.MouseCurrentY != (explicitCoordinates ? 29 : 325))
-                    throw new Exception("Picking left the game's mouse coordinates modified.");
-            }
+            game.MouseCurrentX = 600;
+            game.MouseCurrentY = 325;
+            object?[] args = [game, null];
+            AccessTools.Method(patch, "Prefix").Invoke(null, args);
+            if (game.MouseCurrentX != 800 || game.MouseCurrentY != 450)
+                throw new Exception("Docked viewport picking did not map the game pointer.");
+            AccessTools.Method(patch, "Postfix").Invoke(null, [game, args[1]]);
+            if (game.MouseCurrentX != 600 || game.MouseCurrentY != 325)
+                throw new Exception("Picking left the game's mouse coordinates modified.");
             state.SetValue(null, null);
-            object[] unchanged = [game, 600, 325];
-            AccessTools.Method(patch, "Prefix").Invoke(null, [game, unchanged, null]);
-            if ((int)unchanged[1] != 600 || (int)unchanged[2] != 325)
+            game.MouseCurrentX = 600;
+            game.MouseCurrentY = 325;
+            AccessTools.Method(patch, "Prefix").Invoke(null, [game, null]);
+            if (game.MouseCurrentX != 600 || game.MouseCurrentY != 325)
                 throw new Exception("Picking changed while the workspace was closed.");
         }
         finally { state.SetValue(null, saved); }
-        Console.WriteLine("PASS version-adapted camera FOV and legacy/explicit viewport picking with mouse restoration");
+        Console.WriteLine("PASS 1.22 camera FOV and viewport picking with mouse restoration");
     }
 }
