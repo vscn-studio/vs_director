@@ -410,47 +410,15 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
 
     private void DrawShape(ImDrawListPtr draw, Vector2 origin, ShapeCommand shape)
     {
-        Vector2 min = origin + new Vector2((float)shape.X, (float)shape.Y) * Scale;
-        Vector2 max = min + new Vector2((float)shape.Width, (float)shape.Height) * Scale;
-        uint fill = ShapeColor(shape.Classes);
-        bool selected = shape.Classes.Contains("selected", StringComparison.Ordinal);
+        var rendered = DirectorTimelineRenderer.DrawShape(draw, origin, Scale, shape.Classes, shape.Text,
+            shape.Icon, shape.X, shape.Y, shape.Width, shape.Height);
+        Vector2 min = rendered.Min, max = rendered.Max, size = rendered.TextSize;
         bool textOnly = shape.Classes.Contains("timeline-track-name", StringComparison.Ordinal)
             || shape.Classes.Contains("timeline-track-icon", StringComparison.Ordinal)
             || shape.Classes.Contains("timeline-ruler-label", StringComparison.Ordinal)
             || shape.Classes.Contains("timeline-interval-label", StringComparison.Ordinal);
-        if (shape.Classes.Contains("timeline-key", StringComparison.Ordinal))
-        {
-            Vector2 center = (min + max) * .5f;
-            uint color = selected ? DirectorImGuiTheme.Accent : Color(222, 224, 230);
-            string icon = DirectorImGuiIcons.Get(shape.Icon);
-            bool diamond = shape.Icon == "square-rotated-filled" || icon.Length == 0;
-            if (diamond) icon = DirectorImGuiIcons.Get("square-rotated-filled");
-            if (icon.Length > 0)
-            {
-                float fontSize = diamond ? 24 * Scale : ImGui.GetFontSize();
-                Vector2 size = ImGui.CalcTextSize(icon) * (fontSize / ImGui.GetFontSize());
-                if (selected && !diamond) draw.AddRectFilled(min, max, DirectorImGuiTheme.Selected, 2 * Scale);
-                draw.AddText(ImGui.GetFont(), fontSize, center - size * .5f, color, icon);
-            }
-        }
-        else if (!textOnly)
-        {
-            draw.AddRectFilled(min, max, fill);
-            if (shape.Classes.Contains("timeline-row", StringComparison.Ordinal))
-                draw.AddLine(new Vector2(min.X, max.Y), max, DirectorImGuiTheme.Border);
-            else if (selected) draw.AddRect(min, max, DirectorImGuiTheme.Accent, 0, ImDrawFlags.None, 1.5f * Scale);
-        }
         if (textOnly || !string.IsNullOrWhiteSpace(shape.Text))
         {
-            string icon = DirectorImGuiIcons.Get(shape.Icon);
-            string text = icon.Length > 0 ? icon : shape.Text;
-            Vector2 size = ImGui.CalcTextSize(text);
-            Vector2 position = min + new Vector2(4 * Scale, MathF.Max(0, (max.Y - min.Y - size.Y) * .5f));
-            if (icon.Length > 0) position.X = min.X + (max.X - min.X - size.X) * .5f;
-            draw.PushClipRect(min, max, true);
-            draw.AddText(position, shape.Classes.Contains("timeline-ruler-label", StringComparison.Ordinal)
-                ? DirectorImGuiTheme.Muted : DirectorImGuiTheme.Text, text);
-            draw.PopClipRect();
             string tooltip = shape.Title.Length > 0 ? shape.Title : shape.Text;
             if (tooltip.Length > 0 && (shape.Title.Length > 0 || size.X > max.X - min.X - 8 * Scale) && !shape.Classes.Contains("timeline-ruler-label", StringComparison.Ordinal)
                 && ImGui.IsWindowHovered() && ImGui.IsMouseHoveringRect(min, max))
@@ -688,22 +656,6 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
             EnumMouseButton.Middle => ImGui.IsMouseDown(ImGuiMouseButton.Middle),
             _ => false
         };
-
-    private static uint ShapeColor(string classes)
-    {
-        if (classes.Contains("timeline-ruler", StringComparison.Ordinal)) return DirectorImGuiTheme.Panel;
-        if (classes.Contains("timeline-label-bg", StringComparison.Ordinal)) return DirectorImGuiTheme.Background;
-        if (classes.Contains("timeline-row", StringComparison.Ordinal))
-            return classes.Contains("selected", StringComparison.Ordinal) ? DirectorImGuiTheme.Selected
-                : classes.Contains("alternate", StringComparison.Ordinal) ? Color(39, 37, 45) : Color(32, 32, 40);
-        if (classes.Contains("timeline-interval", StringComparison.Ordinal))
-            return classes.Contains("selected", StringComparison.Ordinal) ? Color(0, 104, 203) : Color(40, 69, 104);
-        if (classes.Contains("timeline-export", StringComparison.Ordinal)) return Color(50, 94, 73, 150);
-        if (classes.Contains("timeline-reorder", StringComparison.Ordinal)) return DirectorImGuiTheme.Accent;
-        if (classes.Contains("timeline-tick", StringComparison.Ordinal)) return classes.Contains("major", StringComparison.Ordinal)
-            ? Color(132, 132, 145) : DirectorImGuiTheme.Border;
-        return DirectorImGuiTheme.Panel;
-    }
 
     private static uint Color(byte r, byte g, byte b, byte a = 255)
         => (uint)(r | (g << 8) | (b << 16) | (a << 24));

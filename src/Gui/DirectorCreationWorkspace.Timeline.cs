@@ -14,7 +14,7 @@ internal sealed partial class DirectorCreationWorkspace
     private Action<float, float, uint>? timelineRowMargins;
     private void TimelineRowBackground(Vector2 row, float width, float height, uint color)
     {
-        ImGui.GetWindowDrawList().AddRectFilled(row, row + new Vector2(width, height), color);
+        DirectorTimelineRenderer.Fill(ImGui.GetWindowDrawList(), row, row + new Vector2(width, height), color);
         timelineRowMargins?.Invoke(row.Y, row.Y + height, color);
     }
     private readonly Dictionary<Guid, bool> timelineObjectExpanded = new();
@@ -132,7 +132,7 @@ internal sealed partial class DirectorCreationWorkspace
         ImGui.InvisibleButton("ruler", new(width, 36 * scale));
         if (ImGui.IsItemActive()) SeekEditTime(T(io.MousePos.X));
         var headerDraw = ImGui.GetWindowDrawList();
-        headerDraw.AddRectFilled(new(x0, rulerY), new(rightEdge, header.Y + headerHeight), DirectorImGuiTheme.Panel);
+        DirectorTimelineRenderer.Fill(headerDraw, new(x0, rulerY), new(rightEdge, header.Y + headerHeight), DirectorImGuiTheme.Panel);
         headerDraw.PushClipRect(new(x0, rulerY), new(rightEdge, header.Y + headerHeight), true);
         double desiredStep = span * (80 * scale) / width;
         var ticks = DirectorCreationTiming.Ruler(desiredStep, TimeDisplay);
@@ -143,8 +143,8 @@ internal sealed partial class DirectorCreationWorkspace
         {
             double t = frame * DirectorCreationTiming.FrameDuration;
             float x = X(t); bool major = frame % ticks.MajorFrames == 0;
-            headerDraw.AddLine(new(x, header.Y + headerHeight - (major ? 12 : 5)), new(x, header.Y + headerHeight), DirectorImGuiTheme.Muted);
-            if (major) headerDraw.AddText(new(x + 3, rulerY + 1), DirectorImGuiTheme.Muted, FormatTime(t));
+            DirectorTimelineRenderer.Line(headerDraw, new(x, header.Y + headerHeight - (major ? 12 : 5)), new(x, header.Y + headerHeight), DirectorImGuiTheme.Muted);
+            if (major) DirectorTimelineRenderer.Text(headerDraw, new(x + 3, rulerY + 1), DirectorImGuiTheme.Muted, FormatTime(t));
         }
         float head = X(EditTime);
         headerDraw.AddTriangleFilled(new(head - 5 * scale, rulerY), new(head + 5 * scale, rulerY), new(head, rulerY + 8 * scale), DirectorImGuiTheme.Accent);
@@ -224,10 +224,8 @@ internal sealed partial class DirectorCreationWorkspace
                         TimelineDrag(draggedKeyStart, key.Time);
                     }
                     Vector2 c = new(X(key.Time), timelineCurves && track.Channel is not (CreationChannel.Visible or CreationChannel.IkWeight) ? CurveY(track,key.Value,row.Y,trackHeight) : row.Y + trackHeight / 2);
-                    string glyph = DirectorImGuiIcons.Get("square-rotated-filled");
-                    float glyphSize = 24 * DirectorImGuiTheme.Scale;
-                    Vector2 glyphBounds = ImGui.CalcTextSize(glyph) * (glyphSize / ImGui.GetFontSize());
-                    draw.AddText(ImGui.GetFont(), glyphSize, c - glyphBounds * .5f, key.Id == keyId || selectedTimelineKeys.Contains(key.Id) ? DirectorImGuiTheme.Accent : 0xffe6e0de, glyph);
+                    DirectorTimelineRenderer.DrawKeyframe(draw, c, "square-rotated-filled",
+                        key.Id == keyId || selectedTimelineKeys.Contains(key.Id), DirectorImGuiTheme.Scale);
                 }
                 draw.PopClipRect();
                 if (ImGui.BeginPopupContextItem("track-menu"))
@@ -290,9 +288,7 @@ internal sealed partial class DirectorCreationWorkspace
                     {
                         Vector2 min = new(X(clip.Start), row.Y + 2), max = new(X(clip.Start + clip.Duration), row.Y + rowHeight - 2);
                         uint color = clip.AudioAssetId == Guid.Empty ? 0xff91644a : 0xff5b8b4d;
-                        draw.AddRectFilled(min, max, clip.Enabled ? color : 0xff555555, 3);
-                        if (clip.Id == clipId) draw.AddRect(min, max, 0xffffffff, 3);
-                        draw.PushClipRect(min, max, true); draw.AddText(min + new Vector2(4, 3), 0xffffffff, clip.Name); draw.PopClipRect();
+                        DirectorTimelineRenderer.DrawClip(draw, min, max, clip.Enabled ? color : 0xff555555, clip.Id == clipId, clip.Name);
                         if (laneHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Left) && ImGui.GetIO().MousePos.X >= x0 && ImGui.IsMouseHoveringRect(min, max))
                         {
                             bool canDrag = !Session.HasTransformDraft;
@@ -391,7 +387,7 @@ internal sealed partial class DirectorCreationWorkspace
             }
             float playhead = X(EditTime);
             draw.PushClipRect(new(x0, ImGui.GetWindowPos().Y), new(rightEdge, gridBottom), true);
-            draw.AddLine(new(playhead, ImGui.GetWindowPos().Y), new(playhead, gridBottom), DirectorImGuiTheme.Accent, 2 * scale);
+            DirectorTimelineRenderer.DrawPlayheadLine(draw, playhead, ImGui.GetWindowPos().Y, gridBottom, scale);
             draw.PopClipRect();
             if (double.IsFinite(timelineDragTarget))
                 DirectorTimelineCursor.DragLines(draw, new(x0, ImGui.GetWindowPos().Y), new(rightEdge, gridBottom),
