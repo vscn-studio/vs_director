@@ -22,6 +22,7 @@ using ProtoBuf;
 const string harmonyId = "vscn.vsdirector.patch-probe";
 if (args.Contains("--obs-performance"))
 {
+    DirectorOffscreenPoseChecks.Run();
     DirectorObsPerformanceChecks.Run();
     return 0;
 }
@@ -4317,7 +4318,10 @@ try
         throw new InvalidOperationException(
             "The isolated local-player animation context does not override camera mode.");
     }
-    if (!offscreenThirdPersonInstructions.Any(instruction =>
+    MethodInfo advancePose = AccessTools.Method(
+        AccessTools.Inner(offscreenLocalPlayerAnimation, "PlayerPoseState"), "Advance");
+    if (!CallsMethod(enterOffscreenThirdPerson, advancePose)
+        || !PatchProcessor.GetCurrentInstructions(advancePose).Any(instruction =>
         instruction.operand is MethodInfo method
         && method.DeclaringType == typeof(EntityHeadController)
         && method.Name == nameof(PlayerHeadController.OnFrame)))
@@ -4343,6 +4347,7 @@ try
                 $"Offscreen third-person renderer yaw binding '{yawBindingName}' did not resolve.");
         }
     }
+    DirectorOffscreenPoseChecks.Run();
     Console.WriteLine("PASS isolated offscreen third-person player animation context");
 
     Type replayPlayerRendererPatch = outlineRenderer.Assembly.GetType(

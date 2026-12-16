@@ -186,6 +186,10 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
                 throw new InvalidOperationException("Cannot release offscreen views during a render pass.");
             }
             views.Clear();
+            if (previewViews.Count == 0)
+            {
+                localPlayerAnimation.Reset();
+            }
         }
 
         foreach (ViewTarget target in targets.Values)
@@ -225,6 +229,9 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
         try
         {
             ReconcileTargets(frameViews);
+            // OBS can skip drawing a view without interrupting the player's turn.
+            // Account for game time once, before filtering or visiting cameras.
+            localPlayerAnimation.BeginFrame(frameViews, frameNumber, frameDeltaTime);
             DirectorLiveOffscreenSession? liveSession = DirectorLiveOffscreenRuntime.Session;
             if (liveSession is not null)
                 frameViews.RemoveAll(view => !framePreviewIds.Contains(view.ViewId)
@@ -305,10 +312,7 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
             view,
             frameNumber,
             frameDeltaTime);
-        using IDisposable? localPlayerAnimationScope = localPlayerAnimation.Enter(
-            view,
-            frameNumber,
-            frameDeltaTime);
+        using IDisposable? localPlayerAnimationScope = localPlayerAnimation.Enter(view);
 
         DirectorOffscreenEngineBindings.RenderLiquidDepth(game);
         RenderShadows();
@@ -662,8 +666,7 @@ internal sealed class DirectorOffscreenLocalPlayerAnimationContext : IDisposable
 
     private readonly ICoreClientAPI capi;
     private readonly ClientMain game;
-    private readonly Dictionary<EntityPlayer, PlayerPoseState> states =
-        new(ReferenceEqualityComparer.Instance);
+    private PlayerPoseState? current;
     private bool failureLogged;
     private bool disposed;
 
@@ -675,19 +678,41 @@ internal sealed class DirectorOffscreenLocalPlayerAnimationContext : IDisposable
         this.game = game;
     }
 
-    internal IDisposable? Enter(
-        DirectorOffscreenViewRequest view,
-        long physicalFrameNumber,
-        float frameDeltaTime)
+    internal void Reset() => current = null;
+
+    internal void BeginFrame(List<DirectorOffscreenViewRequest> views, long frameNumber, float deltaTime)
     {
-        if (disposed
+        if (!disposed
+            && game.player?.CameraMode == EnumCameraMode.FirstPerson
+            && game.EntityPlayer is { } player
+            && DirectorReplayRuntime.Manager?.IsLiveEntitySuppressed(player) != true)
+        {
+            foreach (DirectorOffscreenViewRequest view in views)
+            {
+                if (view.RenderEntities && view.RenderLocalPlayer && view.Pose.Dimension == player.Pos.Dimension)
+                {
+                    if (current is null || !ReferenceEquals(current.Player, player))
+                    {
+                        current = new PlayerPoseState(player);
+                    }
+                    current.BeginFrame(frameNumber, deltaTime);
+                    return;
+                }
+            }
+        }
+        Reset();
+    }
+
+    internal IDisposable? Enter(DirectorOffscreenViewRequest view)
+    {
+        if (current is not { } state
             || !view.RenderEntities
             || !view.RenderLocalPlayer
             || game.player is not { } clientPlayer
             || clientPlayer.CameraMode != EnumCameraMode.FirstPerson
             || game.EntityPlayer is not { } player
             || player.Pos.Dimension != view.Pose.Dimension
-            || DirectorReplayRuntime.Manager?.IsLiveEntitySuppressed(player) == true
+            || !ReferenceEquals(state.Player, player)
             || player.TpAnimManager is not { Animator: { } animator } animationManager
             || ResolveShape(player) is not { } shape
             || !DirectorOffscreenEngineBindings.TryGetEntityRenderer(
@@ -702,29 +727,15 @@ internal sealed class DirectorOffscreenLocalPlayerAnimationContext : IDisposable
         PlayerPoseSnapshot primaryPose = PlayerPoseSnapshot.Capture(player);
         RendererYawSnapshot rendererYaw = RendererYawSnapshot.Capture(renderer);
         EnumCameraMode? previousOverride = clientPlayer.OverrideCameraMode;
-        PlayerPoseState state = GetOrCreateState(player);
         try
         {
-            state.EnsureController(animationManager, animator, player, shape);
-            if (state.LastAdvancedFrame == long.MinValue
-                || physicalFrameNumber < state.LastAdvancedFrame
-                || physicalFrameNumber - state.LastAdvancedFrame > 1)
-            {
-                state.Pose = primaryPose;
-            }
-
             clientPlayer.OverrideCameraMode = EnumCameraMode.ThirdPerson;
-            state.Pose.Apply(player);
+            state.ApplyPose(animationManager, animator, shape);
             // Select the third-person renderer mode before shadow rendering;
             // swimming, gliding, mounted transforms, and mesh selection read
             // this cached mode in addition to ClientPlayer.CameraMode.
             renderer.BeforeRender(0f);
-            float poseDeltaTime = state.LastAdvancedFrame == physicalFrameNumber
-                ? 0f
-                : Math.Clamp(frameDeltaTime, 0f, 0.1f);
-            state.Controller!.OnFrame(poseDeltaTime);
-            state.Pose = PlayerPoseSnapshot.Capture(player);
-            state.LastAdvancedFrame = physicalFrameNumber;
+            state.Advance();
 
             // Animation clips already advanced during the primary frame. Only
             // rebuild joint matrices after applying the detached third-person
@@ -745,31 +756,10 @@ internal sealed class DirectorOffscreenLocalPlayerAnimationContext : IDisposable
             clientPlayer.OverrideCameraMode = previousOverride;
             primaryPose.Apply(player);
             rendererYaw.Restore();
-            state.Reset(primaryPose);
+            Reset();
             LogFailureOnce(exception);
             return null;
         }
-    }
-
-    private PlayerPoseState GetOrCreateState(EntityPlayer player)
-    {
-        if (states.TryGetValue(player, out PlayerPoseState? state))
-        {
-            return state;
-        }
-
-        state = new PlayerPoseState();
-        states[player] = state;
-        if (states.Count > 2)
-        {
-            foreach (EntityPlayer stale in states.Keys
-                .Where(candidate => !ReferenceEquals(candidate, player))
-                .ToArray())
-            {
-                states.Remove(stale);
-            }
-        }
-        return state;
     }
 
     private void Restore(
@@ -825,39 +815,57 @@ internal sealed class DirectorOffscreenLocalPlayerAnimationContext : IDisposable
     public void Dispose()
     {
         disposed = true;
-        states.Clear();
+        Reset();
     }
 
-    private sealed class PlayerPoseState
+    private sealed class PlayerPoseState(EntityPlayer player)
     {
-        internal IAnimator? Animator { get; private set; }
+        private IAnimator? boundAnimator;
+        private PlayerHeadController? controller;
+        private long lastRequestedFrame = long.MinValue;
+        private float pendingDelta;
+        private bool advanced;
 
-        internal PlayerHeadController? Controller { get; private set; }
+        internal EntityPlayer Player { get; } = player;
+        internal PlayerPoseSnapshot Pose { get; private set; }
 
-        internal PlayerPoseSnapshot Pose { get; set; }
-
-        internal long LastAdvancedFrame { get; set; } = long.MinValue;
-
-        internal void EnsureController(
-            PlayerAnimationManager animationManager,
-            IAnimator animator,
-            EntityPlayer player,
-            Shape shape)
+        internal void BeginFrame(long frameNumber, float deltaTime)
         {
-            if (ReferenceEquals(Animator, animator) && Controller is not null)
+            if (frameNumber != lastRequestedFrame + 1)
             {
-                return;
+                // A real break in capture also invalidates the native controller's
+                // in-progress turn. Skipped OBS output frames still visit BeginFrame.
+                controller = null;
+                pendingDelta = 0f;
             }
-
-            Animator = animator;
-            Controller = new PlayerHeadController(animationManager, player, shape);
-            LastAdvancedFrame = long.MinValue;
+            lastRequestedFrame = frameNumber;
+            pendingDelta = Math.Min(0.1f, pendingDelta + deltaTime);
+            advanced = false;
         }
 
-        internal void Reset(PlayerPoseSnapshot pose)
+        internal void ApplyPose(
+            PlayerAnimationManager animationManager,
+            IAnimator animator,
+            Shape shape)
         {
-            Pose = pose;
-            LastAdvancedFrame = long.MinValue;
+            if (controller is null || !ReferenceEquals(boundAnimator, animator))
+            {
+                controller = new PlayerHeadController(animationManager, Player, shape);
+                boundAnimator = animator;
+                Pose = PlayerPoseSnapshot.Capture(Player);
+            }
+            Pose.Apply(Player);
+        }
+
+        internal void Advance()
+        {
+            if (!advanced)
+            {
+                controller!.OnFrame(pendingDelta);
+                Pose = PlayerPoseSnapshot.Capture(Player);
+                pendingDelta = 0f;
+                advanced = true;
+            }
         }
     }
 

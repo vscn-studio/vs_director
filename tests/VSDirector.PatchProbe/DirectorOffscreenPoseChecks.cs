@@ -1,0 +1,81 @@
+using System.Runtime.CompilerServices;
+using HarmonyLib;
+using Vintagestory.API.Client;
+using Vintagestory.API.Common;
+using Vintagestory.API.Common.Entities;
+using Vintagestory.Client.NoObf;
+using VSDirector;
+
+internal static class DirectorOffscreenPoseChecks
+{
+    private sealed class Player : EntityPlayer
+    {
+        internal Player() => Properties = new EntityProperties();
+    }
+
+    internal static void Run()
+    {
+        var entity = new Player();
+        var client = (ClientPlayer)RuntimeHelpers.GetUninitializedObject(typeof(ClientPlayer));
+        var data = (ClientWorldPlayerData)RuntimeHelpers.GetUninitializedObject(typeof(ClientWorldPlayerData));
+        data.PlayerUID = "local";
+        AccessTools.Field(typeof(ClientWorldPlayerData), "entityplayer").SetValue(data, entity);
+        AccessTools.Field(typeof(ClientPlayer), "worlddata").SetValue(client, data);
+        client.OverrideCameraMode = EnumCameraMode.ThirdPerson;
+        var world = ProbeDispatchProxy.Create<IClientWorldAccessor>((method, _) =>
+            method.Name is "get_Player" or "PlayerByUid" ? client : ProbeDispatchProxy.DefaultValue(method.ReturnType));
+        var input = ProbeDispatchProxy.Create<IInputAPI>((method, _) =>
+            method.Name == "get_MouseGrabbed" ? true : ProbeDispatchProxy.DefaultValue(method.ReturnType));
+        var flags = ProbeDispatchProxy.Create<ISettingsClass<bool>>((method, _) => ProbeDispatchProxy.DefaultValue(method.ReturnType));
+        var settings = ProbeDispatchProxy.Create<ISettings>((method, _) =>
+            method.Name == "get_Bool" ? flags : ProbeDispatchProxy.DefaultValue(method.ReturnType));
+        entity.World = world;
+        entity.Api = ProbeDispatchProxy.Create<ICoreClientAPI>((method, _) => method.Name switch
+        {
+            "get_World" => world,
+            "get_Input" => input,
+            "get_Settings" => settings,
+            _ => ProbeDispatchProxy.DefaultValue(method.ReturnType)
+        });
+        var animator = ProbeDispatchProxy.Create<IAnimator>((method, _) =>
+            method.Name == "GetPosebyName" ? new ElementPose() : ProbeDispatchProxy.DefaultValue(method.ReturnType));
+        entity.TpAnimManager.Animator = animator;
+        var shape = new Shape();
+        Type type = typeof(VSDirectorModSystem).Assembly.GetType(
+            "VSDirector.Rendering.DirectorOffscreenLocalPlayerAnimationContext+PlayerPoseState", true)!;
+        object state = Activator.CreateInstance(type, entity)!;
+        void Begin(long frame) => AccessTools.Method(type, "BeginFrame").Invoke(state, [frame, 1f / 120f]);
+        (float Body, float Head) Render(float yaw)
+        {
+            // The main first-person frame always finishes with the body facing the camera.
+            entity.BodyYaw = entity.Pos.Yaw = yaw;
+            entity.Pos.HeadYaw = 0f;
+            AccessTools.Method(type, "ApplyPose").Invoke(state, [entity.TpAnimManager, animator, shape]);
+            AccessTools.Method(type, "Advance").Invoke(state, null);
+            return (entity.BodyYaw, entity.Pos.HeadYaw);
+        }
+
+        Begin(1);
+        var initial = Render(0.2f);
+        if (initial.Body != 0.2f) throw new Exception("Initial offscreen orientation lost.");
+        // 120 Hz game, 30 Hz OBS. Only one in four frames actually draws the player.
+        for (int i = 2; i <= 5; i++) Begin(i);
+        var look = Render(0.8f);
+        if (look.Body != initial.Body || Math.Abs(look.Head - 0.12f) > 0.0001f)
+            throw new Exception($"OBS skipped frames lost third-person head motion: {look}");
+        if (Render(0.8f) != look) throw new Exception("A second view advanced the same turn twice.");
+        Begin(6);
+        var turn = Render(1.6f);
+        if (turn.Body <= look.Body || turn.Body >= 1.6f)
+            throw new Exception("The body did not gradually follow a large turn.");
+        Begin(7);
+        if (Render(0.8f).Body <= turn.Body) throw new Exception("The in-progress native turn was abandoned.");
+        Begin(1);
+        if (Render(1f).Body != 1f) throw new Exception("Frame rewind retained stale player pose.");
+        Begin(2);
+        if (Render(1.2f).Body != 1f) throw new Exception("Frame rewind retained native turn state.");
+        Begin(20);
+        if (Render(2f).Body != 2f) throw new Exception("A new capture reused the preceding take's body yaw.");
+        Console.WriteLine("PASS native third-person body follow across OBS gaps and multiple views");
+    }
+}
