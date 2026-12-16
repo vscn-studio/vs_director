@@ -18,6 +18,12 @@ internal static class ReplayCaptureAreaChecks
         var both = DirectorReplayCaptureArea.MissingChunks(snapshot,
             [(511974.6, 113, 511778.8, 0), (511974.6, 113, 511778.8, 0)], 4);
         Check.Equal(missing.Count, both.Count);
+        var known = snapshot.Chunks.Select(c => (c.ChunkX, c.ChunkY, c.ChunkZ)).ToHashSet();
+        var scheduled = new HashSet<(int X, int Y, int Z)> { missing[0] };
+        var indexed = DirectorReplayCaptureArea.MissingChunks(snapshot,
+            [(511974.6, 113, 511778.8, 0)], 4, known, scheduled);
+        Check.Equal(missing.Count - 1, indexed.Count);
+        Check.False(indexed.Contains(missing[0]));
         Check.Equal(0, DirectorReplayCaptureArea.MissingChunks(snapshot, [(1, 1, 1, 1), (double.NaN, 1, 1, 0)], 4).Count);
         var negative = DirectorReplayCaptureArea.MissingChunks(new() { MapSizeY = 32 }, [(-.1, 0, -.1, 0)], 0);
         Check.Equal((-1, 0, -1), negative.Single());

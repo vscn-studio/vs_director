@@ -11837,7 +11837,9 @@ public sealed partial class VSDirectorModSystem : ModSystem
 
     internal string ReplayTimelineStateShortText()
     {
-        string state = replay?.IsRecordingPaused == true
+        string state = replay?.IsFinalizingRecording == true
+            ? Lang.Get("vsdirector:replay-finalizing-short")
+            : replay?.IsRecordingPaused == true
             ? Lang.Get("vsdirector:replay-recording-paused-short")
             : replay?.IsRecording == true
                 ? Lang.Get("vsdirector:replay-recording-short")
@@ -11858,7 +11860,9 @@ public sealed partial class VSDirectorModSystem : ModSystem
     }
 
     private string CurrentReplayStateLabel()
-        => replay?.IsRecordingPaused == true
+        => replay?.IsFinalizingRecording == true
+            ? Lang.Get("vsdirector:replay-state-finalizing")
+            : replay?.IsRecordingPaused == true
             ? Lang.Get("vsdirector:replay-state-recording-paused")
             : replay?.IsRecording == true
                 ? Lang.Get("vsdirector:replay-state-recording")

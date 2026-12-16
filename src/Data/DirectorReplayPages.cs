@@ -11,7 +11,7 @@ public sealed class DirectorReplayPages
     public const string Suffix = ".pages";
     public const string PrimaryExtension = ".vsdreplay";
     private const uint PrimaryMagic = 0x52445356;
-    private const int PrimaryVersion = 1;
+    private const int PrimaryVersion = 2;
     private const int PrimaryPrefixBytes = 32;
     internal static bool IsPrimary(string path) => path.EndsWith(PrimaryExtension, StringComparison.OrdinalIgnoreCase);
     private const int PageSize = 256;
@@ -49,6 +49,8 @@ public sealed class DirectorReplayPages
         public Dictionary<string, List<int>> SegmentStarts { get; set; } = new();
         [System.Text.Json.Serialization.JsonIgnore]
         public Guid Generation { get; set; }
+        [System.Text.Json.Serialization.JsonIgnore]
+        internal int ContainerVersion { get; set; } = 1;
         public Dictionary<string, Page> Entries { get; set; } = new();
         public List<BlockIndex> Blocks { get; set; } = new();
     }
@@ -86,10 +88,11 @@ public sealed class DirectorReplayPages
         if (!primary && magic != Magic) return null;
         long offset = binary.ReadInt64();
         Guid generation = Guid.Empty;
+        int containerVersion = 1;
         if (primary)
         {
-            int version = binary.ReadInt32();
-            if (version != PrimaryVersion) throw new NotSupportedException($"Unsupported replay container version {version}.");
+            containerVersion = binary.ReadInt32();
+            if (containerVersion is < 1 or > PrimaryVersion) throw new NotSupportedException($"Unsupported replay container version {containerVersion}.");
             generation = new Guid(binary.ReadBytes(16));
             if (generation == Guid.Empty) throw new InvalidDataException("Missing replay generation.");
         }
@@ -99,6 +102,7 @@ public sealed class DirectorReplayPages
         using Stream stream = primary ? new BrotliStream(file, CompressionMode.Decompress, true)
             : new GZipStream(file, CompressionMode.Decompress, true);
         Header h = JsonSerializer.Deserialize<Header>(stream, Options) ?? throw new InvalidDataException("Empty replay page header.");
+        h.ContainerVersion = containerVersion;
         var source = new FileInfo(sourcePath);
         if (primary)
         {
@@ -271,7 +275,9 @@ public sealed class DirectorReplayPages
             using Stream stream = header.Generation != Guid.Empty ? new BrotliStream(memory, CompressionMode.Decompress)
                 : new GZipStream(memory, CompressionMode.Decompress);
             values = header.Generation != Guid.Empty && typeof(T) == typeof(DirectorReplayActorSample)
-                ? (T[])(object)DirectorReplaySampleCodec.Read(stream, entry.Times!)
+                ? (T[])(object)(header.ContainerVersion >= 2
+                    ? DirectorReplaySampleCodec.ReadCompact(stream, entry.Times!)
+                    : DirectorReplaySampleCodec.Read(stream, entry.Times!))
                 : JsonSerializer.Deserialize<T[]>(stream, Options) ?? throw new InvalidDataException("Empty replay page.");
         }
         finally { ArrayPool<byte>.Shared.Return(compressed); }
@@ -381,7 +387,7 @@ public sealed class DirectorReplayPages
                             if (delta)
                             {
                                 using var buffer = new MemoryStream();
-                                decodedBytes = DirectorReplaySampleCodec.Write(buffer, (DirectorReplayActorSample[])(object)page);
+                                decodedBytes = DirectorReplaySampleCodec.WriteCompact(buffer, (DirectorReplayActorSample[])(object)page);
                                 output.Write(buffer.GetBuffer().AsSpan(0, checked((int)buffer.Length)));
                             }
                             else

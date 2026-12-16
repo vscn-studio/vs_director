@@ -66,6 +66,11 @@ if (args.Contains("--replay-world-capture"))
     DirectorReplayWorldCaptureChecks.Run();
     return 0;
 }
+if (args.Contains("--replay-world-sync"))
+{
+    DirectorReplayWorldSyncChecks.Run();
+    return 0;
+}
 if (args.Contains("--replay-actions"))
 {
     DirectorReplayActionChecks.Run();

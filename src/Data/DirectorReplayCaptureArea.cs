@@ -5,9 +5,20 @@ public static class DirectorReplayCaptureArea
 {
     public static IReadOnlyList<(int X, int Y, int Z)> MissingChunks(DirectorReplayWorldSnapshot snapshot,
         IEnumerable<(double X, double Y, double Z, int Dimension)> centers, int radius)
+        => MissingChunks(snapshot, centers, radius, null, null);
+
+    internal static IReadOnlyList<(int X, int Y, int Z)> MissingChunks(DirectorReplayWorldSnapshot snapshot,
+        IEnumerable<(double X, double Y, double Z, int Dimension)> centers, int radius,
+        ISet<(int X, int Y, int Z)>? knownChunks, ISet<(int X, int Y, int Z)>? scheduledChunks)
     {
         radius = Math.Clamp(radius, 0, 16);
-        var known = snapshot.Chunks.Select(c => (c.ChunkX, c.ChunkY, c.ChunkZ)).ToHashSet();
+        HashSet<(int X, int Y, int Z)>? known = null;
+        if (knownChunks is null)
+        {
+            known = new HashSet<(int X, int Y, int Z)>();
+            foreach (DirectorReplayChunkSnapshot chunk in snapshot.Chunks)
+                known.Add((chunk.ChunkX, chunk.ChunkY, chunk.ChunkZ));
+        }
         var missing = new Dictionary<(int X, int Y, int Z), int>();
         int height = Math.Max(1, (snapshot.MapSizeY + 31) / 32);
         foreach (var center in centers)
@@ -20,7 +31,8 @@ public static class DirectorReplayCaptureArea
                     for (int y = 0; y < height; y++)
                     {
                         var key = (x, y, z);
-                        if (known.Contains(key)) continue;
+                        if ((knownChunks?.Contains(key) ?? known!.Contains(key))
+                            || scheduledChunks?.Contains(key) == true) continue;
                         int distance = Math.Abs(x - cx) + Math.Abs(z - cz) + Math.Abs(y - cy);
                         if (!missing.TryGetValue(key, out int previous) || distance < previous) missing[key] = distance;
                     }

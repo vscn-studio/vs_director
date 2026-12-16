@@ -19,7 +19,13 @@ internal sealed partial class DirectorReplayManager
             error = "creation-recording-unavailable";
             return false;
         }
-        return pendingSave is not null || TryFreezeRecording(out error);
+        if (pendingSave is not null)
+        {
+            return true;
+        }
+
+        DrainInitialWorldCaptureSynchronously();
+        return TryFreezeRecording(out error);
     }
 
     internal void DriveCreationWorld(double timeSeconds, bool advancing, double speed)

@@ -77,6 +77,7 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
     }
     private const int ChunkSize = GlobalConstants.ChunkSize;
     private const int ChunkBlockCount = ChunkSize * ChunkSize * ChunkSize;
+    private const int BlockComparisonBatchSize = 128;
     private const int CommitBatchSize = 4096;
     private const int MinimumOperationBudget = 4096;
     private const int BlockEntityOperationCost = 512;
@@ -844,15 +845,24 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
         data.TakeBulkReadLock();
         try
         {
-            while (budget > 0
-                && HasBaselineTime(stopwatch)
-                && comparisonIndex < ChunkBlockCount)
+            int nextTimeCheck = comparisonIndex + BlockComparisonBatchSize;
+            while (budget > 0 && comparisonIndex < ChunkBlockCount)
             {
                 int index = comparisonIndex++;
                 if (data.GetBlockIdUnsafe(index) != solid[index]
                     || data.GetFluid(index) != fluid[index])
                 {
                     changed.Add(index);
+                }
+
+                if (comparisonIndex >= nextTimeCheck)
+                {
+                    if (!HasBaselineTime(stopwatch))
+                    {
+                        break;
+                    }
+
+                    nextTimeCheck += BlockComparisonBatchSize;
                 }
             }
         }

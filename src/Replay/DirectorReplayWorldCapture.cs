@@ -20,6 +20,21 @@ internal static class DirectorReplayWorldCapture
         int requestedRadiusChunks,
         CameraPreset? cameraCenter = null)
     {
+        DirectorReplayWorldSnapshot snapshot = CreateScheduledCapture(
+            capi,
+            requestedRadiusChunks,
+            cameraCenter,
+            (target, chunkX, chunkY, chunkZ) => CaptureChunk(capi, game, target, chunkX, chunkY, chunkZ, 0));
+        return snapshot;
+    }
+
+    internal static DirectorReplayWorldSnapshot CreateScheduledCapture(
+        ICoreClientAPI capi,
+        int requestedRadiusChunks,
+        CameraPreset? cameraCenter,
+        Action<DirectorReplayWorldSnapshot, int, int, int> scheduleChunk)
+    {
+        ArgumentNullException.ThrowIfNull(scheduleChunk);
         if (capi.World.Player?.Entity is not { } player)
         {
             return new DirectorReplayWorldSnapshot();
@@ -44,11 +59,55 @@ internal static class DirectorReplayWorldCapture
             MapSizeY = capi.World.MapSizeY,
             FollowCaptureArea = true
         };
+        var playerChunk = player.Pos.Dimension == dimension
+            ? (
+                X: (int)Math.Floor(player.Pos.X / ChunkSize),
+                Y: (int)Math.Floor(player.Pos.Y / ChunkSize),
+                Z: (int)Math.Floor(player.Pos.Z / ChunkSize))
+            : ((int X, int Y, int Z)?)null;
+        var cameraChunk = useCameraCenter && cameraCenter!.Dimension == dimension
+            ? (
+                X: (int)Math.Floor(cameraCenter.X / ChunkSize),
+                Y: (int)Math.Floor(cameraCenter.Y / ChunkSize),
+                Z: (int)Math.Floor(cameraCenter.Z / ChunkSize))
+            : ((int X, int Y, int Z)?)null;
+        var orderedChunks = new List<(int X, int Y, int Z, long Distance)>(
+            checked((radius * 2 + 1) * (radius * 2 + 1) * verticalChunks));
         for (int chunkZ = centerChunkZ - radius; chunkZ <= centerChunkZ + radius; chunkZ++)
             for (int chunkX = centerChunkX - radius; chunkX <= centerChunkX + radius; chunkX++)
                 for (int chunkY = 0; chunkY < verticalChunks; chunkY++)
-                    CaptureChunk(capi, game, snapshot, chunkX, chunkY, chunkZ, 0);
+                {
+                    long distance = long.MaxValue;
+                    if (playerChunk is { } playerAt)
+                    {
+                        distance = ChunkDistanceSquared(chunkX, chunkY, chunkZ, playerAt);
+                    }
+                    if (cameraChunk is { } cameraAt)
+                    {
+                        distance = Math.Min(distance, ChunkDistanceSquared(chunkX, chunkY, chunkZ, cameraAt));
+                    }
+                    orderedChunks.Add((chunkX, chunkY, chunkZ, distance));
+                }
+        orderedChunks.Sort(static (left, right) =>
+        {
+            int byDistance = left.Distance.CompareTo(right.Distance);
+            if (byDistance != 0) return byDistance;
+            int byY = left.Y.CompareTo(right.Y);
+            if (byY != 0) return byY;
+            int byZ = left.Z.CompareTo(right.Z);
+            return byZ != 0 ? byZ : left.X.CompareTo(right.X);
+        });
+        foreach (var chunk in orderedChunks)
+            scheduleChunk(snapshot, chunk.X, chunk.Y, chunk.Z);
         return snapshot;
+    }
+
+    private static long ChunkDistanceSquared(int x, int y, int z, (int X, int Y, int Z) center)
+    {
+        long dx = x - (long)center.X;
+        long dy = y - (long)center.Y;
+        long dz = z - (long)center.Z;
+        return dx * dx + dy * dy + dz * dz;
     }
 
     // Shared by the initial snapshot, bounded moving-area capture and the

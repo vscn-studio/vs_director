@@ -377,7 +377,9 @@ public sealed class DirectorReplayActorSample
 
     public List<DirectorReplayAnimationSample> AnimationStates { get; set; } = new();
 
-    public DirectorReplayActorSample DeepClone()
+    public DirectorReplayActorSample DeepClone() => DeepClone(true);
+
+    internal DirectorReplayActorSample DeepClone(bool includeAnimationStates)
     {
         return new DirectorReplayActorSample
         {
@@ -435,7 +437,9 @@ public sealed class DirectorReplayActorSample
             EquipmentItems = CloneItemList(EquipmentItems),
             BackpackItems = CloneItemList(BackpackItems),
             Animations = Animations is null ? new List<string>() : new List<string>(Animations),
-            AnimationStates = AnimationStates is null
+            AnimationStates = !includeAnimationStates
+                ? new List<DirectorReplayAnimationSample>()
+                : AnimationStates is null
                 ? new List<DirectorReplayAnimationSample>()
                 : AnimationStates.Where(state => state is not null).Select(state => state.DeepClone()).ToList()
         };

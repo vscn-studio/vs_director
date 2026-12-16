@@ -6,11 +6,13 @@ internal static class ReplayPagingChecks
     {
         CheckDefaultPoseEncoding();
         CheckCollectionPoseEncoding();
+        CheckCompactAnimationEncoding();
         string folder = Path.Combine(Path.GetTempPath(), "director-paging-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         try
         {
             CheckPrimary(folder);
+            CheckLegacyPrimaryV1(folder);
             CheckNativeStatePages(folder);
             string path = Path.Combine(folder, "long.vsdreplay.gz");
             var doc = new DirectorReplayDocument { Name = "Long", WorldId = "test", DurationSeconds = 10000 };
@@ -123,6 +125,128 @@ internal static class ReplayPagingChecks
         var decoded = DirectorReplaySampleCodec.Read(stream, [1, 2]);
         Require(decoded[0].X == 12 && decoded[1].X == 0 && !decoded[0].HasPlayerState
             && decoded[0].CanStandUp == first.CanStandUp, "Default pose or explicit clear did not round trip.");
+    }
+
+    private static void CheckCompactAnimationEncoding()
+    {
+        const int count = 64;
+        var samples = new DirectorReplayActorSample[count];
+        for (int i = 0; i < count; i++)
+        {
+            var state = new DirectorReplayAnimationSample
+            {
+                Code = i < 48 ? "walk" : "run",
+                StateCode = i < 48 ? "move" : "sprint",
+                Progress = i / 63f,
+                RecordedFrame = i < 8 ? null : i * 1.25f,
+                AnimationSpeed = 1.125f,
+                EasingFactor = i / 63f,
+                BlendedWeight = i / 64f,
+                Iterations = i / 12,
+                IsActive = i % 7 != 0,
+                IsRunning = i % 5 != 0,
+                NowPlaying = i % 3 == 0,
+                ShouldRewind = i == 9,
+                ShouldPlayTillEnd = i >= 56,
+                Weight = i % 4 == 0 ? -0f : 0.5f,
+                EaseInSpeed = 8.5f,
+                EaseOutSpeed = 7.25f,
+                BlendMode = i < 48 ? 2 : 3,
+                ElementWeights = new(StringComparer.OrdinalIgnoreCase),
+                ElementBlendModes = new(StringComparer.OrdinalIgnoreCase)
+            };
+            for (int joint = 0; joint < 24; joint++)
+            {
+                string name = "joint-" + joint;
+                state.ElementWeights.Add(name, joint == 7 && i == 10 ? -0f : joint / 24f);
+                state.ElementBlendModes.Add(name, joint % 4);
+            }
+            samples[i] = new DirectorReplayActorSample
+            {
+                TimeSeconds = i / 30d,
+                X = i * 0.125,
+                AnimationStates = i == 30 ? [] : [state]
+            };
+        }
+        using var expanded = new MemoryStream();
+        using var compact = new MemoryStream();
+        DirectorReplaySampleCodec.Write(expanded, samples);
+        DirectorReplaySampleCodec.WriteCompact(compact, samples);
+        Require(compact.Length < expanded.Length * 0.45, "Repeated animation definitions were not substantially compacted.");
+        using var expandedCompressed = new MemoryStream();
+        using (var compressor = new System.IO.Compression.BrotliStream(expandedCompressed, System.IO.Compression.CompressionLevel.Fastest, true))
+            compressor.Write(expanded.GetBuffer(), 0, checked((int)expanded.Length));
+        using var compactCompressed = new MemoryStream();
+        using (var compressor = new System.IO.Compression.BrotliStream(compactCompressed, System.IO.Compression.CompressionLevel.Fastest, true))
+            compressor.Write(compact.GetBuffer(), 0, checked((int)compact.Length));
+        Require(compactCompressed.Length < expandedCompressed.Length * 0.85,
+            "Compact animation definitions did not reduce the Brotli payload size.");
+
+        compact.Position = 0;
+        var decoded = DirectorReplaySampleCodec.ReadCompact(compact, samples.Select(sample => sample.TimeSeconds).ToArray());
+        for (int i = 0; i < samples.Length; i++)
+            Require(System.Text.Json.JsonSerializer.Serialize(decoded[i]) == System.Text.Json.JsonSerializer.Serialize(samples[i]),
+                $"Compact animation state round trip differs at {i}.");
+        decoded[1].AnimationStates[0].ElementWeights["joint-1"] = -99;
+        Require(decoded[2].AnimationStates[0].ElementWeights["joint-1"] != -99,
+            "Compact animation definitions shared mutable dictionaries across samples.");
+    }
+
+    private static void CheckLegacyPrimaryV1(string folder)
+    {
+        string path = Path.Combine(folder, "legacy-v1.vsdreplay");
+        Guid generation = Guid.NewGuid();
+        var samples = new[]
+        {
+            new DirectorReplayActorSample { TimeSeconds = 0, X = 2, AnimationStates = [new() { Code = "idle", Progress = .25f }] },
+            new DirectorReplayActorSample { TimeSeconds = 1, X = 3, AnimationStates = [new() { Code = "idle", Progress = .75f }] }
+        };
+        using var raw = new MemoryStream();
+        DirectorReplaySampleCodec.Write(raw, samples);
+        using var compressed = new MemoryStream();
+        using (var compressor = new System.IO.Compression.BrotliStream(compressed, System.IO.Compression.CompressionLevel.Fastest, true))
+            compressor.Write(raw.GetBuffer(), 0, checked((int)raw.Length));
+        using var file = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+        var binary = new BinaryWriter(file, System.Text.Encoding.UTF8, true);
+        binary.Write(0x52445356u);
+        binary.Write(0L);
+        binary.Write(1);
+        binary.Write(generation.ToByteArray());
+        long pageOffset = file.Position;
+        binary.Write(compressed.GetBuffer(), 0, checked((int)compressed.Length));
+        long headerOffset = file.Position;
+        var header = new DirectorReplayPages.Header
+        {
+            Document = new DirectorReplayDocument
+            {
+                SchemaVersion = 23,
+                NativePayloadVersion = 1,
+                Actors = [new DirectorReplayActorTrack { ActorKey = "legacy", Samples = new() }]
+            }
+        };
+        header.Counts["actor/0/samples"] = samples.Length;
+        header.Counts["actor/0/states"] = 0;
+        header.Counts["actor/0/initial"] = 1;
+        header.PageSizes["actor/0/samples"] = 64;
+        header.SegmentStarts["actor/0/samples"] = [0];
+        header.Entries["actor/0/samples/0"] = new DirectorReplayPages.Page
+        {
+            Offset = pageOffset, Bytes = checked((int)compressed.Length), DecodedBytes = raw.Length,
+            Times = [0, 1]
+        };
+        using (var compressor = new System.IO.Compression.BrotliStream(file, System.IO.Compression.CompressionLevel.Fastest, true))
+            System.Text.Json.JsonSerializer.Serialize(compressor, header);
+        file.Position = 4;
+        binary.Write(headerOffset);
+        binary.Flush();
+        binary.Dispose();
+        file.Flush(true);
+        file.Dispose();
+
+        var loaded = DirectorReplayPages.TryOpen(path) ?? throw new Exception("Legacy v1 primary container was ignored.");
+        loaded.Pages!.PrefetchEnabled = false;
+        Require(loaded.Actors[0].Samples[1].X == 3 && loaded.Actors[0].Samples[1].AnimationStates[0].Progress == .75f,
+            "Legacy v1 animation sample could not be read after the compact codec upgrade.");
     }
 
     private static void CheckPrimary(string folder)

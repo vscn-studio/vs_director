@@ -276,6 +276,8 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
     public bool IsRecordingPaused => recording is not null && recordingPaused;
 
+    public bool IsFinalizingRecording => recordingStopDrainPending;
+
     internal bool TryGetVoiceCaptureRegion(
         out DirectorVoicePosition center,
         out int radiusChunks)
@@ -1793,9 +1795,10 @@ internal sealed partial class DirectorReplayManager : IDisposable
         StopActionWorkflowPreviewActors();
         StopActionPreviewActor();
         StopPlayback();
-        if (recording is not null && !RequestStopRecording(out string error))
+        if (recording is not null)
         {
-            capi.Logger.Warning("VS Director: replay could not be saved before switching worlds: {0}", error);
+            if (!FinishRecordingForWorldTransition(out string error))
+                capi.Logger.Warning("VS Director: replay could not be saved before switching worlds: {0}", error);
         }
 
         RetireStore(store);
@@ -1810,15 +1813,58 @@ internal sealed partial class DirectorReplayManager : IDisposable
         StopActionWorkflowPreviewActors();
         StopActionPreviewActor();
         StopPlayback();
-        if (recording is not null && !RequestStopRecording(out string error))
+        if (recording is not null)
         {
-            capi.Logger.Warning("VS Director: replay could not be saved while leaving world: {0}", error);
+            if (!FinishRecordingForWorldTransition(out string error))
+                capi.Logger.Warning("VS Director: replay could not be saved while leaving world: {0}", error);
         }
 
         RetireStore(store);
         store = null;
         inputLockHandler(false);
     }
+
+    private bool FinishRecordingForWorldTransition(out string error)
+    {
+        error = string.Empty;
+        try
+        {
+            DrainInitialWorldCaptureSynchronously();
+            if (!recordingStopDrainPending && !RequestStopRecording(out error))
+                throw new InvalidOperationException(error);
+            if (!recordingStopDrainPending) return true;
+
+            DrainInitialWorldCaptureSynchronously();
+            if (CompleteRecordingStopDrain(out error)) return true;
+            throw new InvalidOperationException(error);
+        }
+        catch (Exception exception)
+        {
+            error = exception.Message;
+            capi.Logger.Error("VS Director: replay world-transition finalization failed; retrying synchronously: {0}", exception);
+        }
+
+        try
+        {
+            if (StopRecording(out _, out string fallbackError))
+            {
+                capi.Logger.Warning("VS Director: replay was saved through synchronous world-transition recovery.");
+                error = string.Empty;
+                return true;
+            }
+            if (!string.IsNullOrWhiteSpace(fallbackError)) error = $"{error} | {fallbackError}";
+        }
+        catch (Exception exception)
+        {
+            error = $"{error} | {exception.Message}";
+            capi.Logger.Error("VS Director: synchronous replay recovery failed during world transition: {0}", exception);
+        }
+
+        // Never carry the old world's active recording into a replacement store.
+        if (recording is not null) ClearRecordingState();
+        return false;
+    }
+
     internal void RefreshReplayDirectory(string directory)
     {
         if (string.IsNullOrEmpty(capi.World?.SavegameIdentifier)) return;
@@ -1861,6 +1907,13 @@ internal sealed partial class DirectorReplayManager : IDisposable
         }
 
         StopPlayback();
+        pendingInitialWorldCapture.Clear();
+        initialWorldCaptureKeys.Clear();
+        pendingWorldCapture.Clear();
+        pendingWorldCaptureKeys.Clear();
+        recordingSnapshotChunkCoordinates.Clear();
+        scheduledWorldCaptureCoordinates.Clear();
+        recordingStopDrainPending = false;
         string name = string.IsNullOrWhiteSpace(requestedName) ? "Replay" : requestedName.Trim();
         DirectorReplayDocument document = new()
         {
@@ -1880,24 +1933,25 @@ internal sealed partial class DirectorReplayManager : IDisposable
             var snapshotTimer = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                document.WorldSnapshot = DirectorReplayWorldCapture.Capture(
-                    capi,
-                    game,
+                document.WorldSnapshot = BeginInitialWorldCapture(
                     config.ReplaySnapshotRadiusChunks,
                     controller.CurrentPose);
-                document.IncludesWorldSnapshot = document.WorldSnapshot.Chunks.Count > 0;
+                document.IncludesWorldSnapshot = pendingInitialWorldCapture.Count > 0;
                 document.CaptureScope = document.IncludesWorldSnapshot
                     ? DirectorReplayDocument.ClientWorldCaptureScope
                     : DirectorReplayDocument.ClientActorCaptureScope;
             }
             catch (Exception exception)
             {
+                pendingInitialWorldCapture.Clear();
+                initialWorldCaptureKeys.Clear();
+                scheduledWorldCaptureCoordinates.Clear();
                 capi.Logger.Error("VS Director: client world snapshot failed; actor capture will continue: {0}", exception);
             }
             finally
             {
-                capi.Logger.Notification("VS Director: recording initial world snapshot captured {0} chunks in {1} ms.",
-                    document.WorldSnapshot.Chunks.Count, snapshotTimer.ElapsedMilliseconds);
+                capi.Logger.Notification("VS Director: scheduled {0} initial world chunks in {1} ms.",
+                    pendingInitialWorldCapture.Count, snapshotTimer.ElapsedMilliseconds);
             }
         }
 
@@ -1912,17 +1966,18 @@ internal sealed partial class DirectorReplayManager : IDisposable
         pendingBlockChanges = new HashSet<BlockKey>();
         pausedBlockChanges = new HashSet<BlockKey>();
         pausedBlockResyncBatches.Clear();
-        recordingSnapshotChunks = document.WorldSnapshot.Chunks.ToDictionary(
-            chunk => new ChunkKey(
-                chunk.ChunkX,
-                chunk.ChunkY,
-                chunk.ChunkZ,
-                document.WorldSnapshot.Dimension));
+        recordingSnapshotChunks = new Dictionary<ChunkKey, DirectorReplayChunkSnapshot>(document.WorldSnapshot.Chunks.Count);
+        recordingSnapshotChunkCoordinates.Clear();
+        foreach (DirectorReplayChunkSnapshot chunk in document.WorldSnapshot.Chunks)
+        {
+            var key = new ChunkKey(chunk.ChunkX, chunk.ChunkY, chunk.ChunkZ, document.WorldSnapshot.Dimension);
+            recordingSnapshotChunks[key] = chunk;
+            recordingSnapshotChunkCoordinates.Add((chunk.ChunkX, chunk.ChunkY, chunk.ChunkZ));
+        }
         decodedSnapshotChunkKey = null;
         decodedSnapshotSolid = null;
         decodedSnapshotFluid = null;
         recordingElapsedSeconds = 0d;
-        pendingWorldCapture.Clear();
         nextWorldCaptureScan = 0;
         recordingAccumulator = 0d;
         entityStateAccumulator = 0d;
@@ -1951,6 +2006,11 @@ internal sealed partial class DirectorReplayManager : IDisposable
         {
             error = "replay-save-in-progress";
             return false;
+        }
+
+        if (pendingSave is null && HasPendingWorldCapture)
+        {
+            DrainInitialWorldCaptureSynchronously();
         }
 
         if (pendingSave is null && !TryFreezeRecording(out error))
@@ -1984,16 +2044,71 @@ internal sealed partial class DirectorReplayManager : IDisposable
             return false;
         }
 
+        if (recordingStopDrainPending)
+        {
+            return true;
+        }
+
+        if (pendingSave is null && HasPendingWorldCapture)
+        {
+            if (recording is null)
+            {
+                error = "replay-not-recording";
+                return false;
+            }
+
+            try
+            {
+                if (!recordingPaused)
+                {
+                    SynchronizeCaptureClock();
+                    ProcessPausedBlockResync(int.MaxValue);
+                    FlushPendingBlockChanges();
+                    CaptureFrame(recordingElapsedSeconds);
+                    CaptureFullEntityStates(recordingElapsedSeconds);
+                    CaptureBlockEntityChanges();
+                }
+                pendingBlockEntityCapture = null;
+                recordingPaused = true;
+                recordingStopDrainPending = true;
+                PlaybackStateChanged?.Invoke();
+                return true;
+            }
+            catch (Exception exception)
+            {
+                capi.Logger.Error("VS Director: replay stop could not begin world snapshot finalization: {0}", exception);
+                error = exception.Message;
+                return false;
+            }
+        }
+
         if (pendingSave is null && !TryFreezeRecording(out error))
         {
             return false;
         }
 
         PendingReplaySave active = pendingSave!;
+        StartPendingSave(active);
+        return true;
+    }
+
+    private void StartPendingSave(PendingReplaySave active)
+    {
         active.Error = string.Empty;
         active.Operation.Start();
         SchedulePendingSaveCompletion(active);
         PlaybackStateChanged?.Invoke();
+    }
+
+    private bool CompleteRecordingStopDrain(out string error)
+    {
+        recordingStopDrainPending = false;
+        if (!TryFreezeRecording(out error))
+        {
+            recordingStopDrainPending = true;
+            return false;
+        }
+        if (pendingSave is { } save) StartPendingSave(save);
         return true;
     }
 
@@ -2069,6 +2184,11 @@ internal sealed partial class DirectorReplayManager : IDisposable
             {
                 lock (particleCaptureSync)
                 {
+                    if (active.WorldSnapshot.Chunks.Count == 0)
+                    {
+                        active.IncludesWorldSnapshot = false;
+                        active.CaptureScope = DirectorReplayDocument.ClientActorCaptureScope;
+                    }
                     capi.Logger.Notification("VS Director: recording recovered {0} intermediate motion samples from native server updates.", recordingRecoveredMotionSamples);
                     active.DurationSeconds = recordingElapsedSeconds;
                     pendingSave = new PendingReplaySave(
@@ -4452,12 +4572,32 @@ internal sealed partial class DirectorReplayManager : IDisposable
     {
         PollPendingSave();
         PollPendingPreloadEditorLoad();
-        UpdateLiveActionCapture(deltaTime);
         DirectorReplayDocument? active = recording;
-        if (active is null || recordingPaused)
+        if (active is null)
         {
             return;
         }
+
+        if (recordingStopDrainPending)
+        {
+            CaptureStopDrainWorldChunks();
+            if (!HasPendingWorldCapture)
+            {
+                if (!CompleteRecordingStopDrain(out string error))
+                {
+                    capi.Logger.Error("VS Director: replay finalization is waiting to retry: {0}", error);
+                }
+            }
+            return;
+        }
+
+        if (recordingPaused)
+        {
+            CaptureInitialWorldChunks();
+            return;
+        }
+
+        UpdateLiveActionCapture(deltaTime);
 
         double dt = SynchronizeCaptureClock();
         ProcessPausedBlockResync(PendingBlockChangesPerTick);
@@ -6488,6 +6628,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
         DirectorReplayDocument? active = recording;
         if (active is null
             || applyingReplayState
+            || recordingStopDrainPending
             || !CaptureWorld
             || !WithinCapturedWorld(active, position))
         {
@@ -6541,6 +6682,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
         DirectorReplayDocument? active = recording;
         if (active is null
             || applyingReplayState
+            || recordingStopDrainPending
             || !CaptureWorld
             || !WithinCapturedWorld(active, position))
         {
@@ -6606,6 +6748,17 @@ internal sealed partial class DirectorReplayManager : IDisposable
         }
 
         BlockKey key = BlockKey.From(position);
+        ChunkKey observedChunk = ChunkKey.FromBlock(key);
+        if ((initialWorldCaptureKeys.Contains(observedChunk) || pendingWorldCaptureKeys.Contains(observedChunk))
+            && !recordingSnapshotChunks.ContainsKey(observedChunk))
+        {
+            CaptureRecordingChunk(observedChunk);
+        }
+        if (recordingStopDrainPending)
+        {
+            return;
+        }
+
         if (recordingPaused)
         {
             QueueBlockPosition(
@@ -11353,7 +11506,13 @@ internal sealed partial class DirectorReplayManager : IDisposable
         pausedBlockChanges.Clear();
         pausedBlockResyncBatches.Clear();
         recordingSnapshotChunks.Clear();
+        pendingInitialWorldCapture.Clear();
+        initialWorldCaptureKeys.Clear();
+        scheduledWorldCaptureCoordinates.Clear();
+        recordingStopDrainPending = false;
         pendingWorldCapture.Clear();
+        pendingWorldCaptureKeys.Clear();
+        recordingSnapshotChunkCoordinates.Clear();
         nextWorldCaptureScan = 0;
         renderedCapturePoses.Clear();
         serverMotionCaptures.Clear();
