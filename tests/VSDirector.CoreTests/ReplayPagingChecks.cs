@@ -4,6 +4,7 @@ internal static class ReplayPagingChecks
 {
     internal static void Run()
     {
+        CheckDefaultPoseEncoding();
         string folder = Path.Combine(Path.GetTempPath(), "director-paging-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         try
@@ -54,6 +55,22 @@ internal static class ReplayPagingChecks
             Require(DirectorReplayPages.TryOpen(path) is null, "Stale page cache was accepted.");
         }
         finally { Directory.Delete(folder, true); }
+    }
+
+    private static void CheckDefaultPoseEncoding()
+    {
+        var first = new DirectorReplayActorSample { TimeSeconds = 1, X = 12 };
+        var second = first.DeepClone();
+        second.TimeSeconds = 2;
+        second.X = 0;
+        using var stream = new MemoryStream();
+        DirectorReplaySampleCodec.Write(stream, [first, second]);
+        string encoded = System.Text.Encoding.UTF8.GetString(stream.ToArray());
+        Require(!encoded.Contains("\"HasPlayerState\"", StringComparison.Ordinal), "Default fields should be omitted from the first pose.");
+        stream.Position = 0;
+        var decoded = DirectorReplaySampleCodec.Read(stream, [1, 2]);
+        Require(decoded[0].X == 12 && decoded[1].X == 0 && !decoded[0].HasPlayerState
+            && decoded[0].CanStandUp == first.CanStandUp, "Default pose or explicit clear did not round trip.");
     }
 
     private static void CheckPrimary(string folder)

@@ -3,7 +3,7 @@ using System.Text.Json.Serialization.Metadata;
 
 namespace VSDirector.Data;
 
-/// <summary>Each segment starts with a complete pose. Subsequent objects contain changed fields,
+/// <summary>Each segment starts from a default pose. Objects contain changed fields,
 /// including explicit clears. Sample timestamps live in the seek index.</summary>
 internal static class DirectorReplaySampleCodec
 {
@@ -12,12 +12,17 @@ internal static class DirectorReplaySampleCodec
         .Where(p => p.Name != nameof(DirectorReplayActorSample.TimeSeconds)).ToArray();
     private static readonly Dictionary<string, JsonPropertyInfo> ByName = Fields.ToDictionary(p => p.Name);
     private static readonly JsonPropertyInfo[] AnimationFields = Options.GetTypeInfo(typeof(DirectorReplayAnimationSample)).Properties.ToArray();
+    private static readonly DirectorReplayActorSample Defaults = new();
+    private static readonly long[] DefaultSizes = Fields.Select(field =>
+        (long)System.Text.Encoding.UTF8.GetByteCount(field.Name) + 3
+        + JsonSerializer.SerializeToUtf8Bytes(field.Get!(Defaults), field.PropertyType, Options).Length).ToArray();
 
     internal static long Write(Stream output, DirectorReplayActorSample[] samples)
     {
         using var writer = new Utf8JsonWriter(output);
         var previous = new object?[Fields.Length];
-        var sizes = new long[Fields.Length];
+        for (int j = 0; j < Fields.Length; j++) previous[j] = Fields[j].Get!(Defaults);
+        var sizes = (long[])DefaultSizes.Clone();
         long expanded = 0;
         writer.WriteStartArray();
         for (int i = 0; i < samples.Length; i++)
@@ -27,7 +32,7 @@ internal static class DirectorReplaySampleCodec
             {
                 var field = Fields[j];
                 object? value = field.Get!(samples[i]);
-                if (i == 0 || !Equal(previous[j], value))
+                if (!Equal(previous[j], value))
                 {
                     long start = writer.BytesCommitted + writer.BytesPending;
                     writer.WritePropertyName(field.Name);

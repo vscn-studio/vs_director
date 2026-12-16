@@ -53,7 +53,13 @@ internal sealed class DirectorObsSharedFrameSink : IDirectorOffscreenFrameSink, 
             return;
         }
 
-        ReadbackSlot? slot = slots.FirstOrDefault(candidate => candidate.Fence == IntPtr.Zero);
+        ReadbackSlot? slot = null;
+        foreach (ReadbackSlot candidate in slots)
+        {
+            if (candidate.Fence != IntPtr.Zero) continue;
+            slot = candidate;
+            break;
+        }
         if (slot is null)
         {
             transport.ReportDroppedVideoFrame();
@@ -61,7 +67,9 @@ internal sealed class DirectorObsSharedFrameSink : IDirectorOffscreenFrameSink, 
         }
 
         slot.Sequence = ++sequence;
-        slot.TimestampNanoseconds = Stopwatch.GetTimestamp() * 1_000_000_000L / Stopwatch.Frequency;
+        long timestamp = Stopwatch.GetTimestamp();
+        slot.TimestampNanoseconds = timestamp / Stopwatch.Frequency * 1_000_000_000L
+            + timestamp % Stopwatch.Frequency * 1_000_000_000L / Stopwatch.Frequency;
         slot.Fence = gl!.SubmitRead(slot.BufferId, width, height);
         scheduledFrames++;
     }
@@ -101,10 +109,13 @@ internal sealed class DirectorObsSharedFrameSink : IDirectorOffscreenFrameSink, 
 
     private void DrainReadySlots()
     {
-        foreach (ReadbackSlot slot in slots
-            .Where(candidate => candidate.Fence != IntPtr.Zero)
-            .OrderBy(candidate => candidate.Sequence))
+        while (true)
         {
+            ReadbackSlot? slot = null;
+            foreach (ReadbackSlot candidate in slots)
+                if (candidate.Fence != IntPtr.Zero && (slot is null || candidate.Sequence < slot.Sequence))
+                    slot = candidate;
+            if (slot is null) break;
             DirectorOpenGlPboApi.FenceStatus status = gl!.PollFence(slot.Fence);
             if (status == DirectorOpenGlPboApi.FenceStatus.Pending)
             {

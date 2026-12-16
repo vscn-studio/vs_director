@@ -1,6 +1,4 @@
-using System.Buffers;
 using System.IO.MemoryMappedFiles;
-using System.Runtime.InteropServices;
 
 namespace VSDirector.Rendering;
 
@@ -45,7 +43,6 @@ internal sealed class DirectorObsSharedTransport : IDisposable
     private readonly MemoryMappedViewAccessor view;
     private readonly int frameBytes;
     private readonly long audioDataOffset;
-    private readonly byte[] videoCopyBuffer;
     private bool disposed;
 
     internal int Width { get; }
@@ -87,7 +84,6 @@ internal sealed class DirectorObsSharedTransport : IDisposable
             + (long)AudioCapacityFrames * AudioChannels * sizeof(short));
         map = CreateMap(capacity);
         view = map.CreateViewAccessor(0L, capacity, MemoryMappedFileAccess.ReadWrite);
-        videoCopyBuffer = ArrayPool<byte>.Shared.Rent(frameBytes);
         InitializeHeader();
     }
 
@@ -102,7 +98,7 @@ internal sealed class DirectorObsSharedTransport : IDisposable
         }
     }
 
-    internal void PublishVideo(IntPtr pixels, long timestampNanoseconds)
+    internal unsafe void PublishVideo(IntPtr pixels, long timestampNanoseconds)
     {
         if (pixels == IntPtr.Zero)
         {
@@ -114,9 +110,18 @@ internal sealed class DirectorObsSharedTransport : IDisposable
             ThrowIfDisposed();
             long sequence = view.ReadInt64(VideoSequenceOffset) + 1L;
             int slot = (int)(sequence % VideoSlotCount);
-            Marshal.Copy(pixels, videoCopyBuffer, 0, frameBytes);
             long offset = checked(HeaderBytes + (long)slot * frameBytes);
-            view.WriteArray(offset, videoCopyBuffer, 0, frameBytes);
+            byte* destination = null;
+            try
+            {
+                view.SafeMemoryMappedViewHandle.AcquirePointer(ref destination);
+                destination += view.PointerOffset + offset;
+                Buffer.MemoryCopy((void*)pixels, destination, frameBytes, frameBytes);
+            }
+            finally
+            {
+                if (destination != null) view.SafeMemoryMappedViewHandle.ReleasePointer();
+            }
             view.Write(VideoTimestampOffset, timestampNanoseconds);
             view.Write(ProducerHeartbeatOffset, Environment.TickCount64);
             view.Write(ActiveVideoSlotOffset, slot);
@@ -256,7 +261,6 @@ internal sealed class DirectorObsSharedTransport : IDisposable
             }
             view.Dispose();
             map.Dispose();
-            ArrayPool<byte>.Shared.Return(videoCopyBuffer);
         }
     }
 }

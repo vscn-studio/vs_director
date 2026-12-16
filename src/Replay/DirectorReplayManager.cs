@@ -129,6 +129,9 @@ internal sealed partial class DirectorReplayManager : IDisposable
     private readonly Dictionary<long, RecordingActorBinding> recordingEntityActors = new();
     private readonly Dictionary<string, string> recordingReusableActorTypes = new(StringComparer.Ordinal);
     private HashSet<string> recordingVisibleActors = new(StringComparer.Ordinal);
+    private HashSet<string> recordingNextVisibleActors = new(StringComparer.Ordinal);
+    private readonly HashSet<long> recordingLoadedEntityIds = new();
+    private readonly List<string> recordingPreviouslyVisibleActors = new();
     private Dictionary<BlockKey, CachedBlockEntity> recordingBlockEntities = new();
     private Dictionary<BlockKey, CachedBlockState> recordingBlockStates = new();
     private readonly ConditionalWeakTable<object, ReplayLoadedSoundMarker> replayLoadedSounds = new();
@@ -5678,20 +5681,22 @@ internal sealed partial class DirectorReplayManager : IDisposable
         }
 
         Entity[] loadedEntities = LoadedCaptureEntities(applyCapacity: false);
-        HashSet<long> loadedEntityIds = loadedEntities
-            .Select(entity => entity.EntityId)
-            .ToHashSet();
-        string[] previouslyVisible = recordingVisibleActors.ToArray();
-        HashSet<string> visible = new(StringComparer.Ordinal);
-        foreach (Entity entity in ApplyCaptureCapacity(loadedEntities))
+        recordingLoadedEntityIds.Clear();
+        foreach (Entity entity in loadedEntities) recordingLoadedEntityIds.Add(entity.EntityId);
+        recordingPreviouslyVisibleActors.Clear();
+        recordingPreviouslyVisibleActors.AddRange(recordingVisibleActors);
+        recordingNextVisibleActors.Clear();
+        int captureCount = Math.Min(loadedEntities.Length, Math.Clamp(CaptureMaxActors, 1, 2048));
+        for (int index = 0; index < captureCount; index++)
         {
+            Entity entity = loadedEntities[index];
             DirectorReplayActorTrack? track = EnsureActor(entity, timeSeconds);
             if (track is null)
             {
                 continue;
             }
 
-            visible.Add(track.ActorKey);
+            recordingNextVisibleActors.Add(track.ActorKey);
             if (!recordingVisibleActors.Contains(track.ActorKey))
             {
                 track.Lifetimes.Add(new DirectorReplayActorLifetime
@@ -5705,12 +5710,13 @@ internal sealed partial class DirectorReplayManager : IDisposable
             AddOrReplaceSample(track, CaptureSample(entity, timeSeconds));
         }
 
-        foreach (string actorKey in previouslyVisible.Where(actorKey => !visible.Contains(actorKey)))
+        foreach (string actorKey in recordingPreviouslyVisibleActors)
         {
+            if (recordingNextVisibleActors.Contains(actorKey)) continue;
             if (actors.TryGetValue(actorKey, out DirectorReplayActorTrack? disappeared)
                 && disappeared.Lifetimes.Count > 0)
             {
-                if (IsRecordingActorStillLoaded(disappeared, loadedEntityIds))
+                if (IsRecordingActorStillLoaded(disappeared, recordingLoadedEntityIds))
                 {
                     continue;
                 }
@@ -5720,7 +5726,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
             }
         }
 
-        recordingVisibleActors = visible;
+        (recordingVisibleActors, recordingNextVisibleActors) = (recordingNextVisibleActors, recordingVisibleActors);
         active.DurationSeconds = timeSeconds;
     }
 
@@ -11320,6 +11326,9 @@ internal sealed partial class DirectorReplayManager : IDisposable
         recordingEntityActors.Clear();
         recordingReusableActorTypes.Clear();
         recordingVisibleActors.Clear();
+        recordingNextVisibleActors.Clear();
+        recordingPreviouslyVisibleActors.Clear();
+        recordingLoadedEntityIds.Clear();
         recordingBlockEntities.Clear();
         recordingBlockStates.Clear();
         pendingBlockChanges.Clear();

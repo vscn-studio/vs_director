@@ -225,6 +225,10 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
         try
         {
             ReconcileTargets(frameViews);
+            DirectorLiveOffscreenSession? liveSession = DirectorLiveOffscreenRuntime.Session;
+            if (liveSession is not null)
+                frameViews.RemoveAll(view => !framePreviewIds.Contains(view.ViewId)
+                    && !liveSession.ShouldRenderView(this, view.ViewId));
             if (frameViews.Count == 0)
             {
                 return;
@@ -245,7 +249,7 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
                         view,
                         targets[view.ViewId],
                         frameNumber,
-                        frameDeltaTime,
+                        liveSession?.RenderDelta(this, view.ViewId, frameDeltaTime) ?? frameDeltaTime,
                         frameSinks,
                         frameContributors,
                         clearColor);

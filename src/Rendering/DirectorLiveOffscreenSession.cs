@@ -14,6 +14,9 @@ internal sealed class DirectorLiveOffscreenSession : IDisposable
     private readonly string name;
     private readonly int width;
     private readonly int height;
+    private readonly int obsFramesPerSecond;
+    private long lastObsFrameSlot = -1;
+    private long lastObsRenderMilliseconds = -1;
     private readonly DirectorObsSharedTransport? transport;
     private readonly IDirectorOffscreenFrameSink sink;
     private readonly DirectorObsSharedFrameSink? obsSink;
@@ -74,6 +77,7 @@ internal sealed class DirectorLiveOffscreenSession : IDisposable
         this.name = string.IsNullOrWhiteSpace(name) ? "VS Director" : name.Trim();
         this.width = width;
         this.height = height;
+        obsFramesPerSecond = Math.Clamp(framesPerSecond, 1, 240);
         this.poseEvaluator = poseEvaluator ?? throw new ArgumentNullException(nameof(poseEvaluator));
         this.playerPositionEvaluator = playerPositionEvaluator
             ?? throw new ArgumentNullException(nameof(playerPositionEvaluator));
@@ -159,6 +163,22 @@ internal sealed class DirectorLiveOffscreenSession : IDisposable
 
     internal void SetRecording(bool recording)
         => transport?.SetRecording(recording);
+
+    // Limit only the live OBS view. File export and independent preview views
+    // have their own clocks and must continue to render on their schedules.
+    internal bool ShouldRenderView(DirectorOffscreenMultiViewRenderer owner, Guid candidate)
+        => obsSink is null || !ReferenceEquals(renderer, owner) || candidate != viewId
+            || DirectorObsFramePacing.IsDue(clock.ElapsedMilliseconds, obsFramesPerSecond, ref lastObsFrameSlot);
+
+    internal float RenderDelta(DirectorOffscreenMultiViewRenderer owner, Guid candidate, float fallback)
+    {
+        if (obsSink is null || !ReferenceEquals(renderer, owner) || candidate != viewId) return fallback;
+        long now = clock.ElapsedMilliseconds;
+        float delta = lastObsRenderMilliseconds < 0 ? fallback
+            : Math.Clamp((now - lastObsRenderMilliseconds) / 1000f, 0f, .1f);
+        lastObsRenderMilliseconds = now;
+        return delta;
+    }
 
     internal void BeforeOffscreenRender()
     {

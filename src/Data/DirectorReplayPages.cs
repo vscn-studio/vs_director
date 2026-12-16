@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Compression;
 using System.Text.Json;
 
@@ -257,13 +258,19 @@ public sealed class DirectorReplayPages
         }
         if (entry.Offset < 12 || entry.Bytes < 0 || entry.Offset > file.Length - entry.Bytes) throw new InvalidDataException("Invalid replay page offset.");
         file.Position = entry.Offset;
-        byte[] compressed = new byte[entry.Bytes]; file.ReadExactly(compressed);
-        using var memory = new MemoryStream(compressed, false);
-        using Stream stream = header.Generation != Guid.Empty ? new BrotliStream(memory, CompressionMode.Decompress)
-            : new GZipStream(memory, CompressionMode.Decompress);
-        T[] values = header.Generation != Guid.Empty && typeof(T) == typeof(DirectorReplayActorSample)
-            ? (T[])(object)DirectorReplaySampleCodec.Read(stream, entry.Times!)
-            : JsonSerializer.Deserialize<T[]>(stream, Options) ?? throw new InvalidDataException("Empty replay page.");
+        byte[] compressed = ArrayPool<byte>.Shared.Rent(entry.Bytes);
+        T[] values;
+        try
+        {
+            file.ReadExactly(compressed.AsSpan(0, entry.Bytes));
+            using var memory = new MemoryStream(compressed, 0, entry.Bytes, writable: false);
+            using Stream stream = header.Generation != Guid.Empty ? new BrotliStream(memory, CompressionMode.Decompress)
+                : new GZipStream(memory, CompressionMode.Decompress);
+            values = header.Generation != Guid.Empty && typeof(T) == typeof(DirectorReplayActorSample)
+                ? (T[])(object)DirectorReplaySampleCodec.Read(stream, entry.Times!)
+                : JsonSerializer.Deserialize<T[]>(stream, Options) ?? throw new InvalidDataException("Empty replay page.");
+        }
+        finally { ArrayPool<byte>.Shared.Return(compressed); }
         lock (gate)
         {
             PagesRead++;
