@@ -15,6 +15,10 @@ public sealed class DirectorReplayPages
     private const int PrimaryPrefixBytes = 32;
     internal static bool IsPrimary(string path) => path.EndsWith(PrimaryExtension, StringComparison.OrdinalIgnoreCase);
     private const int PageSize = 256;
+    private const int StatePageSize = 16;
+    // Native entity snapshots can contain large mod-defined watched attributes.
+    // Bound the ordinary page working set without splitting an individual state.
+    private const int StatePagePayloadLimit = 192 * 1024;
     private const uint Magic = 0x50445356;
     private const long CacheLimit = 16 * 1024 * 1024;
     private readonly string path;
@@ -329,11 +333,12 @@ public sealed class DirectorReplayPages
                 {
                     h.Counts[key] = items.Count;
                     bool delta = primary && typeof(T) == typeof(DirectorReplayActorSample);
+                    bool stateSegments = primary && typeof(T) == typeof(DirectorReplayActorState);
                     int size = delta ? 64 : typeof(T) == typeof(DirectorReplayActorSample) ? 16
-                        : typeof(T) == typeof(DirectorReplayActorState) ? 8
+                        : stateSegments ? StatePageSize : typeof(T) == typeof(DirectorReplayActorState) ? 8
                         : typeof(T) == typeof(DirectorReplayVoiceFrame) ? 16 : PageSize;
                     h.PageSizes[key] = size;
-                    if (delta) h.SegmentStarts[key] = new();
+                    if (delta || stateSegments) h.SegmentStarts[key] = new();
                     for (int i = 0, segment = 0; i < items.Count; segment++)
                     {
                         token.ThrowIfCancellationRequested();
@@ -344,6 +349,21 @@ public sealed class DirectorReplayPages
                             double end = Timestamp(items[i])!.Value + 4d;
                             int j = 1;
                             while (j < length && Timestamp(items[i + j])!.Value < end) j++;
+                            length = j;
+                        }
+                        else if (stateSegments)
+                        {
+                            h.SegmentStarts[key].Add(i);
+                            long bytes = 0;
+                            int j = 0;
+                            while (j < length)
+                            {
+                                var state = (DirectorReplayActorState)(object)items[i + j]!;
+                                int nextBytes = state.Data?.Length ?? 0;
+                                if (j > 0 && bytes + nextBytes > StatePagePayloadLimit) break;
+                                bytes += nextBytes;
+                                j++;
+                            }
                             length = j;
                         }
                         var page = new T[length];

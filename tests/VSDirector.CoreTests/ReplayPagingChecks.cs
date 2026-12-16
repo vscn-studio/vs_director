@@ -11,6 +11,7 @@ internal static class ReplayPagingChecks
         try
         {
             CheckPrimary(folder);
+            CheckNativeStatePages(folder);
             string path = Path.Combine(folder, "long.vsdreplay.gz");
             var doc = new DirectorReplayDocument { Name = "Long", WorldId = "test", DurationSeconds = 10000 };
             var track = new DirectorReplayActorTrack { ActorKey = "a", EntityCode = "test:actor", InitialState = [1, 2, 3] };
@@ -56,6 +57,30 @@ internal static class ReplayPagingChecks
             Require(DirectorReplayPages.TryOpen(path) is null, "Stale page cache was accepted.");
         }
         finally { Directory.Delete(folder, true); }
+    }
+
+    private static void CheckNativeStatePages(string folder)
+    {
+        string path = Path.Combine(folder, "state-pages.vsdreplay");
+        var doc = new DirectorReplayDocument();
+        var actor = new DirectorReplayActorTrack { ActorKey = "state-pages" };
+        for (int i = 0; i < 70; i++)
+        {
+            byte[] data = new byte[i == 10 ? 200 * 1024 : 16];
+            data[0] = (byte)i;
+            actor.States.Add(new() { TimeSeconds = i, Data = data });
+        }
+        doc.Actors.Add(actor);
+        DirectorReplayPages.Write(path, doc);
+        var loaded = DirectorReplayPages.TryOpen(path)!;
+        loaded.Pages!.PrefetchEnabled = false;
+        foreach (int index in new[] { 69, 10, 0, 11, 42, 43, 9, 68 })
+        {
+            var state = DirectorReplayMath.FindActorState(loaded.Actors[0], index + .5)!;
+            Require(state.TimeSeconds == index && state.Data[0] == index, "Variable native-state page seek differs.");
+        }
+        Require(loaded.Actors[0].States[10].Data.Length == 200 * 1024, "Oversized native state was truncated.");
+        Require(loaded.Pages.PagesRead == 6, "Native state segments did not honor count and payload limits.");
     }
 
     private static void CheckCollectionPoseEncoding()
