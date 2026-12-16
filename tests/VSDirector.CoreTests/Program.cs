@@ -15,6 +15,9 @@ internal static class SmokeTests
 {
     private static readonly (string Name, Func<Task> Run)[] Cases =
     {
+        ("capture clock retains stalls and excludes explicit pauses", RunSync(ReplayCaptureRecoveryChecks.Clock)),
+        ("native server bursts retain curved motion and existing replay data", RunSync(ReplayCaptureRecoveryChecks.Recovery)),
+        ("capture recovery bounds, teleports, dimensions and zero-allocation packet ring", RunSync(ReplayCaptureRecoveryChecks.Bounds)),
         ("head motion interpolation, local camera axes, trimming, deterministic seek, mute, persistence and undo", RunSync(HeadMotionChecks.Run)),
         ("recording capture area follows player and camera", RunSync(ReplayCaptureAreaChecks.Run)),
         ("preset groups persist, collapse, mute and delete all children; visual elements restore baseline", RunSync(ReplayElementGroupChecks.Run)),

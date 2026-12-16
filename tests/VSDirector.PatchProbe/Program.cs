@@ -20,6 +20,11 @@ using VSDirector.Networking;
 using ProtoBuf;
 
 const string harmonyId = "vscn.vsdirector.patch-probe";
+if (args.Contains("--replay-capture"))
+{
+    DirectorReplayCaptureChecks.Run();
+    return 0;
+}
 if (args.Contains("--obs-performance"))
 {
     DirectorOffscreenPoseChecks.Run();

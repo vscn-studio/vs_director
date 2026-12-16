@@ -941,6 +941,14 @@ internal static class ReplayEntityShapeRendererPatch
     }
 }
 
+[HarmonyPatch(typeof(EntityBehaviorInterpolatePosition), nameof(EntityBehaviorInterpolatePosition.OnReceivedServerPos))]
+internal static class ReplayServerMotionCapturePatch
+{
+    [HarmonyPrefix]
+    private static void Prefix(EntityBehavior __instance, bool __0)
+        => DirectorReplayRuntime.Manager?.CaptureServerMotion(__instance.entity, __0);
+}
+
 internal static class ReplayPositionInterpolationIsolationPatch
 {
     private static FieldInfo? behaviorEntityField;

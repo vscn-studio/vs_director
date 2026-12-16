@@ -489,6 +489,14 @@ public static class DirectorReplayMath
             return true;
         }
 
+        InterpolateSample(actor, left, right, time, sample);
+        return true;
+    }
+
+    internal static void InterpolateSample(
+        DirectorReplayActorTrack actor, DirectorReplayActorSample left, DirectorReplayActorSample right,
+        double time, DirectorReplayActorSample sample)
+    {
         double duration = right.TimeSeconds - left.TimeSeconds;
         double amount = Math.Clamp((time - left.TimeSeconds) / duration, 0d, 1d);
         sample.TimeSeconds = time;
@@ -520,7 +528,6 @@ public static class DirectorReplayMath
             : (right.Z - left.Z) / duration;
         InterpolatePlaybackState(left, right, amount, sample);
         CopyInterpolatedAnimations(left, right, amount, sample);
-        return true;
     }
 
     public static float LerpAngleRadians(float from, float to, double amount)

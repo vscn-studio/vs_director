@@ -1176,6 +1176,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
         }
 
         renderedCapturePoses[entity.EntityId] = new ReplayRenderedPose(
+            game.InWorldEllapsedMs,
             entity.Pos.X,
             entity.Pos.Y,
             entity.Pos.Z,
@@ -1926,6 +1927,8 @@ internal sealed partial class DirectorReplayManager : IDisposable
         recordingAccumulator = 0d;
         entityStateAccumulator = 0d;
         recordingPaused = false;
+        captureClock.Reset(game.InWorldEllapsedMs);
+        serverMotionCaptures.Clear();
         lock (particleCaptureSync)
         {
             capturedParticles.Clear();
@@ -2055,6 +2058,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
             bool wasPaused = recordingPaused;
             if (!wasPaused)
             {
+                SynchronizeCaptureClock();
                 ProcessPausedBlockResync(int.MaxValue);
                 FlushPendingBlockChanges();
                 CaptureFrame(recordingElapsedSeconds);
@@ -2065,6 +2069,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
             {
                 lock (particleCaptureSync)
                 {
+                    capi.Logger.Notification("VS Director: recording recovered {0} intermediate motion samples from native server updates.", recordingRecoveredMotionSamples);
                     active.DurationSeconds = recordingElapsedSeconds;
                     pendingSave = new PendingReplaySave(
                         active,
@@ -2094,6 +2099,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
         if (!recordingPaused)
         {
+            SynchronizeCaptureClock();
             ProcessPausedBlockResync(int.MaxValue);
             FlushPendingBlockChanges();
             CaptureFrame(recordingElapsedSeconds);
@@ -2102,9 +2108,12 @@ internal sealed partial class DirectorReplayManager : IDisposable
             pendingEntityStateCaptures.Clear();
             pendingBlockEntityCapture = null;
             recordingPaused = true;
+            captureClock.Pause(game.InWorldEllapsedMs);
+            serverMotionCaptures.Clear();
         }
         else
         {
+            captureClock.Resume(game.InWorldEllapsedMs);
             recordingPaused = false;
             ResynchronizeLoadedSounds();
             if (pausedBlockChanges.Count > 0)
@@ -4450,6 +4459,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
             return;
         }
 
+        double dt = SynchronizeCaptureClock();
         ProcessPausedBlockResync(PendingBlockChangesPerTick);
         CaptureAdditionalWorldChunks();
         FlushPendingBlockChanges(PendingBlockChangesPerTick);
@@ -4460,8 +4470,6 @@ internal sealed partial class DirectorReplayManager : IDisposable
             return;
         }
 
-        double dt = float.IsFinite(deltaTime) && deltaTime > 0f ? Math.Min(deltaTime, 1f) : 0d;
-        recordingElapsedSeconds += dt;
         recordingAccumulator += dt;
         entityStateAccumulator += dt;
 
@@ -5680,13 +5688,15 @@ internal sealed partial class DirectorReplayManager : IDisposable
             return;
         }
 
-        Entity[] loadedEntities = LoadedCaptureEntities(applyCapacity: false);
+        List<Entity> loadedEntities = LoadedCaptureEntities(applyCapacity: false);
         recordingLoadedEntityIds.Clear();
         foreach (Entity entity in loadedEntities) recordingLoadedEntityIds.Add(entity.EntityId);
         recordingPreviouslyVisibleActors.Clear();
         recordingPreviouslyVisibleActors.AddRange(recordingVisibleActors);
         recordingNextVisibleActors.Clear();
-        int captureCount = Math.Min(loadedEntities.Length, Math.Clamp(CaptureMaxActors, 1, 2048));
+        int recoveryBudget = 512;
+        long recoveryTicks = Stopwatch.Frequency / 500;
+        int captureCount = Math.Min(loadedEntities.Count, Math.Clamp(CaptureMaxActors, 1, 2048));
         for (int index = 0; index < captureCount; index++)
         {
             Entity entity = loadedEntities[index];
@@ -5707,8 +5717,10 @@ internal sealed partial class DirectorReplayManager : IDisposable
             }
 
             track.Lifetimes[^1].EndSeconds = timeSeconds;
-            AddOrReplaceSample(track, CaptureSample(entity, timeSeconds));
+            CaptureActorFrame(entity, track, timeSeconds, ref recoveryBudget, ref recoveryTicks);
         }
+
+        PruneServerMotionCaptures(timeSeconds);
 
         foreach (string actorKey in recordingPreviouslyVisibleActors)
         {
@@ -5843,23 +5855,17 @@ internal sealed partial class DirectorReplayManager : IDisposable
         }
     }
 
-    private Entity[] LoadedCaptureEntities(bool applyCapacity = true)
+    private List<Entity> LoadedCaptureEntities(bool applyCapacity = true)
     {
-        Entity[] loaded = capi.World.LoadedEntities.Values
-            .Where(IsRecordingCaptureEntityEligible)
-            .OrderByDescending(entity => actionWorkflowRecordingGhosts.ContainsKey(entity))
-            .ThenByDescending(entity => entity is EntityPlayer)
-            .ThenByDescending(IsReusableTransientCaptureEntity)
-            .ThenByDescending(entity => entity.IsCreature)
-            .ThenBy(entity => entity.EntityId)
-            .ToArray();
-        return applyCapacity ? ApplyCaptureCapacity(loaded) : loaded;
+        captureCandidates.Clear();
+        foreach (Entity entity in capi.World.LoadedEntities.Values)
+            if (IsRecordingCaptureEntityEligible(entity)) captureCandidates.Add(entity);
+        captureCandidates.Sort(captureCandidateComparison ??= CompareCaptureCandidates);
+        int capacity = Math.Clamp(CaptureMaxActors, 1, 2048);
+        if (applyCapacity && captureCandidates.Count > capacity)
+            captureCandidates.RemoveRange(capacity, captureCandidates.Count - capacity);
+        return captureCandidates;
     }
-
-    private Entity[] ApplyCaptureCapacity(IEnumerable<Entity> entities)
-        => entities
-            .Take(Math.Clamp(CaptureMaxActors, 1, 2048))
-            .ToArray();
 
     private bool IsRecordingActorStillLoaded(
         DirectorReplayActorTrack track,
@@ -6111,7 +6117,9 @@ internal sealed partial class DirectorReplayManager : IDisposable
             recordingVisibleActors.Add(track.ActorKey);
         }
 
-        AddOrReplaceSample(track, CaptureSample(entity, recordingElapsedSeconds));
+        int recoveryBudget = 0;
+        long recoveryTicks = 0;
+        CaptureActorFrame(entity, track, recordingElapsedSeconds, ref recoveryBudget, ref recoveryTicks);
         CaptureEntityState(entity, track, recordingElapsedSeconds);
     }
 
@@ -6416,6 +6424,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
         renderedCapturePoses.Remove(entity.EntityId);
         if (recording is null || recordingPaused || applyingReplayState || entity.EntityId < 0)
         {
+            serverMotionCaptures.Remove(entity.EntityId);
             return;
         }
 
@@ -6432,24 +6441,30 @@ internal sealed partial class DirectorReplayManager : IDisposable
         }
         else
         {
+            serverMotionCaptures.Remove(entity.EntityId);
             return;
         }
 
         if (recordingActors?.TryGetValue(key, out DirectorReplayActorTrack? track) != true || track is null)
         {
+            serverMotionCaptures.Remove(entity.EntityId);
             return;
         }
 
         bool renderableAtDespawn = IsCaptureEntityEligible(entity);
+        double captureTime = Math.Max(recordingElapsedSeconds, captureClock.Seconds(game.InWorldEllapsedMs));
         if (renderableAtDespawn)
         {
-            AddOrReplaceSample(track, CaptureSample(entity, recordingElapsedSeconds));
+            int recoveryBudget = 64;
+            long recoveryTicks = Stopwatch.Frequency / 500;
+            CaptureActorFrame(entity, track, captureTime, ref recoveryBudget, ref recoveryTicks);
         }
+        serverMotionCaptures.Remove(entity.EntityId);
         if (track.Lifetimes.Count > 0)
         {
             if (renderableAtDespawn)
             {
-                track.Lifetimes[^1].EndSeconds = recordingElapsedSeconds;
+                track.Lifetimes[^1].EndSeconds = captureTime;
             }
             track.Lifetimes[^1].EndedByDespawn = true;
         }
@@ -7174,7 +7189,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
         entity.OnEntityDespawn(new EntityDespawnData { Reason = EnumDespawnReason.Removed });
     }
 
-    private DirectorReplayActorSample CaptureSample(Entity entity, double timeSeconds)
+    private DirectorReplayActorSample CaptureSample(Entity entity, double timeSeconds, DirectorReplayActorSample? previous = null)
     {
         EntityPlayer? player = entity as EntityPlayer;
         List<DirectorReplayAnimationSample> animationStates = player is not null
@@ -7187,7 +7202,10 @@ internal sealed partial class DirectorReplayManager : IDisposable
                 normalizePlayerCodes: false);
         List<string> animations = animationStates.Select(state => state.Code).ToList();
         EntityAgent? agent = entity as EntityAgent;
-        ReplayRenderedPose? renderedPose = renderedCapturePoses.TryGetValue(entity.EntityId, out ReplayRenderedPose? pose)
+        long nowMilliseconds = game.InWorldEllapsedMs;
+        ReplayRenderedPose? renderedPose = renderedCapturePoses.TryGetValue(entity.EntityId, out ReplayRenderedPose pose)
+            && nowMilliseconds >= pose.CapturedMilliseconds
+            && nowMilliseconds - pose.CapturedMilliseconds <= 100
             ? pose
             : null;
         bool hasRecordedThirdPersonPose = player is not null
@@ -7237,12 +7255,12 @@ internal sealed partial class DirectorReplayManager : IDisposable
             ServerHandUse = (int)(player?.ServerControls.HandUse ?? EnumHandInteract.None),
             WalkYaw = player?.WalkYaw ?? 0f,
             WalkPitch = player?.WalkPitch ?? 0f,
-            RightHandItem = SerializeItemStack(player?.RightHandItemSlot?.Itemstack),
-            LeftHandItem = SerializeItemStack(player?.LeftHandItemSlot?.Itemstack),
-            EquipmentItems = SerializeInventory(
-                player?.Player?.InventoryManager.GetOwnInventory("character")),
-            BackpackItems = SerializeInventory(
-                player?.Player?.InventoryManager.GetOwnInventory("backpack")),
+            RightHandItem = SerializeCaptureItem(player?.RightHandItemSlot?.Itemstack, previous?.RightHandItem),
+            LeftHandItem = SerializeCaptureItem(player?.LeftHandItemSlot?.Itemstack, previous?.LeftHandItem),
+            EquipmentItems = SerializeCaptureInventory(
+                player?.Player?.InventoryManager.GetOwnInventory("character"), previous?.EquipmentItems),
+            BackpackItems = SerializeCaptureInventory(
+                player?.Player?.InventoryManager.GetOwnInventory("backpack"), previous?.BackpackItems),
             Animations = animations,
             AnimationStates = animationStates
         };
@@ -11338,6 +11356,10 @@ internal sealed partial class DirectorReplayManager : IDisposable
         pendingWorldCapture.Clear();
         nextWorldCaptureScan = 0;
         renderedCapturePoses.Clear();
+        serverMotionCaptures.Clear();
+        expiredServerMotionCaptures.Clear();
+        captureCandidates.Clear();
+        recordingRecoveredMotionSamples = 0;
         decodedSnapshotChunkKey = null;
         decodedSnapshotSolid = null;
         decodedSnapshotFluid = null;
@@ -11817,7 +11839,8 @@ internal sealed partial class DirectorReplayManager : IDisposable
         public int NextChunkIndex { get; set; }
     }
 
-    private sealed record ReplayRenderedPose(
+    private readonly record struct ReplayRenderedPose(
+        long CapturedMilliseconds,
         double X,
         double Y,
         double Z,
