@@ -11,6 +11,12 @@ internal static class TimelineMediaChecks
             && rows.At(140) == 2 && rows.At(200) == 3, "Row boundaries disagree with hit testing.");
         Check(rows.Top(2) - rows.Top(1) == 100 && rows.MaxFirst(160) == 1, "Scrolled variable row geometry differs.");
         Guid id = Guid.NewGuid();
+        DirectorAudioClipPlacement.Interval[] clips = [new(Guid.NewGuid(), 2, 4), new(id, 4, 5), new(Guid.NewGuid(), 6, 9)];
+        double? Place(double start, double length) => DirectorAudioClipPlacement.Find(clips, id, start, length, 10, .08);
+        Check(Place(4.04, 1) == 4 && Place(4.95, 1) == 5 && Place(4.5, 1) == 4.5
+            && Place(5, 2) == 4 && Place(5, 3) == 9, "Audio clip did not fit/snap to the nearest free gap.");
+        Check(DirectorAudioClipPlacement.Find(clips, Guid.Empty, 2, 4, 6, .08) == null,
+            "An occupied track accepted an overlapping clip.");
         var layout = DirectorWorkspaceDocument.Normalize(new() { TimelineRowHeights = new() { [id] = 100 } });
         var copy = layout.DeepClone(); copy.TimelineRowHeights[id] = 80;
         Check(layout.TimelineRowHeights[id] == 100 && new DirectorTimelineRows([double.NaN, 999]).Top(2) == 200, "Row heights do not normalize or clone.");

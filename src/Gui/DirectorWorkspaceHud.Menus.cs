@@ -126,7 +126,16 @@ internal sealed partial class DirectorWorkspaceHud
         float diameter = 40 * scale;
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Math.Max(0, (ImGui.GetContentRegionAvail().X - diameter) / 2));
         ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, diameter * .5f);
-        if (DirectorImGuiIcons.Button(DirectorImGuiIcons.Get(recording ? "player-stop" : "microphone") + "##voice-record", new(diameter)))
+        bool pressed = ImGui.Button("##voice-record", new(diameter));
+        var center = Vector2.Round((ImGui.GetItemRectMin() + ImGui.GetItemRectMax()) * .5f);
+        var glyph = ImGui.GetWindowDrawList();
+        if (recording)
+        {
+            var halfSize = new Vector2(MathF.Round(diameter * .18f));
+            glyph.AddRectFilled(center - halfSize, center + halfSize, ImGui.GetColorU32(ImGuiCol.Text), scale);
+        }
+        else glyph.AddCircleFilled(center, MathF.Round(diameter * .22f), ImGui.GetColorU32(new Vector4(.96f, .27f, .27f, 1)));
+        if (pressed)
         {
             if (!recording) recorder.Start(voiceTakeName);
             else if (recorder.Stop())
@@ -249,8 +258,10 @@ internal sealed partial class DirectorWorkspaceHud
         {
             try
             {
+                voiceFileImportError = string.Empty;
                 bool applied = ApplyVoiceAudioAsset(voiceAudioPath);
-                voiceFileImportError = applied ? string.Empty : Lang.Get("vsdirector:voice-no-selected-keyframe");
+                if (!applied && voiceFileImportError.Length == 0)
+                    voiceFileImportError = Lang.Get("vsdirector:voice-no-selected-keyframe");
                 if (applied)
                 {
                     ImGui.CloseCurrentPopup();
@@ -405,6 +416,19 @@ internal sealed partial class DirectorWorkspaceHud
                 if (group is not null) group.Name = Path.GetFileNameWithoutExtension(path);
                 else track.Name = Path.GetFileNameWithoutExtension(path);
             }
+            var occupied = timeline.ElementKeyframes.Where(f => f.TrackId == track.Id && f.Id != editable.Id
+                    && !string.IsNullOrEmpty(f.AudioAsset))
+                .Select(f => new DirectorAudioClipPlacement.Interval(f.Id, f.TimeSeconds,
+                    f.TimeSeconds + AudioClipLength(f, AudioClipSourceDuration(f))))
+                .Where(c => c.End > c.Start).OrderBy(c => c.Start).ToArray();
+            double? start = DirectorAudioClipPlacement.Find(occupied, editable.Id, editable.TimeSeconds,
+                AudioClipLength(editable, AudioClipSourceDuration(editable)), owner.ReplayDurationSeconds, 0);
+            if (!start.HasValue)
+            {
+                voiceFileImportError = Lang.Get("vsdirector:voice-track-full");
+                return false;
+            }
+            editable.TimeSeconds = start.Value;
             committed = CommitReplayViewportTimeline(timeline);
             if (committed)
             {

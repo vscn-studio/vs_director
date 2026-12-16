@@ -724,7 +724,6 @@ internal sealed partial class DirectorWorkspaceHud : GuiDialog
     {
         if (creationWorkspace?.Active == true) { UpdateCreationViewport(); DirectorWorkspaceViewportRuntime.UseGameHudViewport(); return; }
         CheckPaneSplitRelease();
-        UpdateImGuiTimelineFrame();
         UpdateInspectorBounds();
         UpdateGameViewportRuntime();
         var previewPanel = layout.Panel("preview");

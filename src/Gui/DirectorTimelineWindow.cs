@@ -18,8 +18,8 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
         double X, double Y, double Width, double Height) : Command(X, Y, Width, Height);
     private sealed record WaveformCommand(string Id, float[] Magnitudes,
         double X, double Y, double Width, double Height) : Command(X, Y, Width, Height);
-    private sealed record AudioTrimCommand(string Id, double Start, double SourceDuration, double TrimStart,
-        double TrimEnd, double PixelsPerSecond, Action<double, double, double> Commit,
+    private sealed record AudioTrimCommand(Guid Id, Guid TrackId, double Start, double SourceDuration, double TrimStart,
+        double TrimEnd, double PixelsPerSecond, Action<Guid, double, double, double> Commit,
         Action Select, bool Selected, double X, double Y, double Width, double Height) : Command(X, Y, Width, Height);
     private sealed record AudioGainLineCommand(string Id, double GainDecibels, Action<double> Commit,
         double X, double Y, double Width, double Height) : Command(X, Y, Width, Height);
@@ -42,6 +42,7 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
     private readonly Action cancel;
     private readonly Action escape;
     private readonly DirectorImGuiWorkspace workspace;
+    internal Action? BeforeDraw { get; init; }
     private float Scale => (float)Math.Max(.001, GuiElement.scaled(1));
     private readonly List<Command> commands = new();
     private readonly List<Rect> interactive = new();
@@ -54,7 +55,12 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
     private bool playheadVisible;
     private string cursorLabel = "";
     private double cursorDragX = double.NaN, cursorOriginalX = double.NaN;
-    private string audioTrimDragId = "";
+    private Guid audioTrimDragId;
+    private sealed record AudioLane(Guid Id, Rect Bounds, DirectorAudioClipPlacement.Interval[] Occupied, double LastStart);
+    private readonly List<AudioLane> audioLanes = new();
+    private AudioLane? dropLane;
+    private bool audioDragMoved;
+    private (Vector2 Min, Vector2 Max, Rect Bounds)? dropPreview;
     private string audioGainDragId = "";
     private double audioGainDragStartDecibels, audioGainDragDecibels;
     private float audioGainGrabOffset;
@@ -96,7 +102,7 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
     internal void SetInputEnabled(bool enabled)
     {
         inputEnabled = enabled;
-        if (!enabled && dragging) CancelPointer();
+        if (!enabled) CancelPointer();
     }
 
     internal void OpenTimeline() => Open();
@@ -108,6 +114,7 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
         panelWidth = Math.Max(1, width);
         panelHeight = Math.Max(1, height);
         commands.Clear();
+        audioLanes.Clear();
         interactive.Clear();
         playheadVisible = false;
         cursorLabel = "";
@@ -147,10 +154,14 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
         float[] magnitudes)
         => commands.Add(new WaveformCommand(id, magnitudes, x, y, w, h));
 
-    internal void AudioTrimClip(string id, double start, double sourceDuration, double trimStart,
+    internal void AudioLaneBounds(Guid id, double x, double y, double width, double height,
+        DirectorAudioClipPlacement.Interval[] occupied, double lastStart)
+        => audioLanes.Add(new(id, new((float)x, (float)y, (float)width, (float)height), occupied, lastStart));
+
+    internal void AudioTrimClip(Guid id, Guid trackId, double start, double sourceDuration, double trimStart,
         double trimEnd, double pixelsPerSecond, double x, double y, double width, double height,
-        Action<double, double, double> commit, Action select, bool selected)
-        => commands.Add(new AudioTrimCommand(id, start, sourceDuration, trimStart, trimEnd,
+        Action<Guid, double, double, double> commit, Action select, bool selected)
+        => commands.Add(new AudioTrimCommand(id, trackId, start, sourceDuration, trimStart, trimEnd,
             pixelsPerSecond, commit, select, selected, x, y, width, height));
 
     internal void AudioGainLine(string id, double gainDecibels, Action<double> commit,
@@ -204,6 +215,7 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
             if (visible)
             {
                 workspace.ReportBounds("timeline", ImGui.GetCursorScreenPos(), ImGui.GetContentRegionAvail());
+                BeforeDraw?.Invoke();
                 DrawSurface();
             }
         }
@@ -219,6 +231,9 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
         draw.AddRectFilled(origin, origin + canvas, DirectorImGuiTheme.Background);
         interactive.Clear();
         audioGainLineHoveredThisFrame = false;
+        dropPreview = null;
+        if (audioTrimDragId != Guid.Empty && !commands.OfType<AudioTrimCommand>().Any(c => c.Id == audioTrimDragId))
+            CancelPointer();
 
         foreach (var command in commands.ToArray())
         {
@@ -253,6 +268,15 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
             }
         }
 
+        if (dropPreview is { } preview)
+        {
+            var bounds = preview.Bounds;
+            draw.PushClipRect(origin + new Vector2(bounds.X, bounds.Y) * Scale,
+                origin + new Vector2(bounds.X + bounds.Width, bounds.Y + bounds.Height) * Scale, true);
+            draw.AddRectFilled(preview.Min, preview.Max, Color(119, 125, 227, 100), 4 * Scale);
+            draw.AddRect(preview.Min, preview.Max, Color(240, 240, 245), 4 * Scale);
+            draw.PopClipRect();
+        }
         if (playheadVisible)
         {
             float x = (float)Math.Clamp(playheadX, playheadLeft, playheadRight);
@@ -276,7 +300,7 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
         bool inside = mouse.X >= origin.X && mouse.Y >= origin.Y
             && mouse.X <= origin.X + canvas.X && mouse.Y <= origin.Y + canvas.Y
             && ImGui.IsWindowHovered(ImGuiHoveredFlags.ChildWindows);
-        if (!inside && !dragging && audioTrimDragId.Length == 0) return;
+        if (!inside && !dragging && audioTrimDragId == Guid.Empty) return;
 
         int globalX = (int)Math.Round(mouse.X);
         int globalY = (int)Math.Round(mouse.Y);
@@ -340,7 +364,7 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
         interactive.Add(new Rect((float)line.X, top, (float)line.Width, height));
         Vector2 mouse = ImGui.GetMousePos();
         float localMouseY = (mouse.Y - origin.Y) / scale;
-        bool inside = inputEnabled && !dragging && audioTrimDragId.Length == 0 && ImGui.IsWindowHovered()
+        bool inside = inputEnabled && !dragging && audioTrimDragId == Guid.Empty && ImGui.IsWindowHovered()
             && ImGui.IsMouseHoveringRect(new Vector2(x1 + 7 * scale, y - 2.5f * scale), new Vector2(x2 - 7 * scale, y + 2.5f * scale))
             && localMouseY >= top && localMouseY <= top + height;
         bool highlighted = inside || audioGainDragId == line.Id;
@@ -457,7 +481,7 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
     private void DrawAudioTrim(ImDrawListPtr draw, Vector2 origin, AudioTrimCommand clip)
     {
         float scale = Scale;
-        float minimumDuration = .02f;
+        const double minimumDuration = .02;
         double sourceDuration = Math.Max(minimumDuration, clip.SourceDuration);
         double initialTrimStart = Math.Clamp(clip.TrimStart, 0, sourceDuration - minimumDuration);
         double initialTrimEnd = clip.TrimEnd > 0
@@ -467,8 +491,14 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
         double trimStart = initialTrimStart;
         double trimEnd = initialTrimEnd;
         bool activeDrag = audioTrimDragId == clip.Id;
+        var lane = audioLanes.FirstOrDefault(lane => lane.Id == clip.TrackId);
+        if (lane == null) return;
+        var localMouse = (ImGui.GetMousePos() - origin) / scale;
         if (activeDrag)
         {
+            if (ImGui.IsKeyPressed(ImGuiKey.Escape)) { CancelPointer(); return; }
+            audioDragMoved |= ImGui.IsMouseDragging(ImGuiMouseButton.Left)
+                || ImGui.GetMouseDragDelta(ImGuiMouseButton.Left).LengthSquared() > 0;
             float mouseX = ImGui.GetMousePos().X;
             double delta = (mouseX - audioTrimDragMouseX) / Math.Max(.001, clip.PixelsPerSecond * scale);
             if (audioClipDragging)
@@ -476,11 +506,22 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
                 start = Math.Max(0, audioTrimBaseStart + delta);
                 trimStart = audioTrimBaseTrimStart;
                 trimEnd = audioTrimBaseTrimEnd;
+                dropLane = audioLanes.FirstOrDefault(target => target.Bounds.Contains(localMouse));
+                if (dropLane != null)
+                {
+                    double? placement = DirectorAudioClipPlacement.Find(dropLane.Occupied, clip.Id, start,
+                        trimEnd - trimStart, dropLane.LastStart, 8 / clip.PixelsPerSecond);
+                    if (placement.HasValue) start = placement.Value;
+                    else dropLane = null;
+                }
             }
             else if (audioTrimDraggingStart)
             {
                 double maximum = audioTrimBaseTrimEnd - minimumDuration;
-                trimStart = Math.Clamp(audioTrimBaseTrimStart + delta, 0, maximum);
+                double previousEnd = lane.Occupied.Where(c => c.Id != clip.Id && c.End <= clip.Start)
+                    .Select(c => c.End).DefaultIfEmpty(0).Max();
+                double earliest = Math.Clamp(audioTrimBaseTrimStart + previousEnd - clip.Start, 0, maximum);
+                trimStart = Math.Clamp(audioTrimBaseTrimStart + delta, earliest, maximum);
                 start = Math.Max(0, audioTrimBaseStart + trimStart - audioTrimBaseTrimStart);
                 trimEnd = audioTrimBaseTrimEnd;
             }
@@ -488,7 +529,10 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
             {
                 start = audioTrimBaseStart;
                 trimStart = audioTrimBaseTrimStart;
-                trimEnd = Math.Clamp(audioTrimBaseTrimEnd + delta, trimStart + minimumDuration, sourceDuration);
+                double next = lane.Occupied.Where(c => c.Id != clip.Id && c.Start >= clip.Start + initialTrimEnd - initialTrimStart - 1e-9)
+                    .Select(c => c.Start).DefaultIfEmpty(double.PositiveInfinity).Min();
+                double maximum = Math.Clamp(trimStart + next - start, trimStart + minimumDuration, sourceDuration);
+                trimEnd = Math.Clamp(audioTrimBaseTrimEnd + delta, trimStart + minimumDuration, maximum);
             }
             audioTrimDragStart = start;
             audioTrimDragTrimStart = trimStart;
@@ -506,11 +550,17 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
         Vector2 fullMax = origin + new Vector2(fullRight, rowBottom) * scale;
         Vector2 clipMin = origin + new Vector2(left, rowTop) * scale;
         Vector2 bottom = origin + new Vector2(right, rowBottom) * scale;
-        if (left > fullLeft)
+        if (activeDrag && audioClipDragging && audioDragMoved && dropLane != null)
+        {
+            var bounds = dropLane.Bounds;
+            dropPreview = (origin + new Vector2(left, bounds.Y + 1) * scale,
+                origin + new Vector2(right, bounds.Y + bounds.Height - 1) * scale, bounds);
+        }
+        if (activeDrag && !audioClipDragging && left > fullLeft)
             draw.AddRectFilled(fullMin, origin + new Vector2(left, rowBottom) * scale, Color(17, 22, 27, 190));
-        if (right < fullRight)
+        if (activeDrag && !audioClipDragging && right < fullRight)
             draw.AddRectFilled(origin + new Vector2(right, rowTop) * scale, fullMax, Color(17, 22, 27, 190));
-        if (clip.Selected)
+        if (clip.Selected && !(activeDrag && audioClipDragging && audioDragMoved))
             draw.AddRect(clipMin, bottom, Color(255, 255, 255), 5 * scale, ImDrawFlags.RoundCornersAll, 1.25f * scale);
 
         var startBounds = new Rect(left - 7, rowTop, 14, rowBottom - rowTop);
@@ -527,13 +577,14 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
         bool onClipBody = localX >= left && localX <= right && localY >= rowTop && localY <= rowBottom;
         if ((onStartHandle || onEndHandle) && ImGui.IsWindowHovered())
             DirectorImGuiTooltip.Show(Vintagestory.API.Config.Lang.Get("vsdirector:voice-trim-hint"));
-        if (!activeDrag && inputEnabled && !dragging && ImGui.IsWindowHovered() && audioTrimDragId.Length == 0
+        if (!activeDrag && inputEnabled && !dragging && ImGui.IsWindowHovered() && lane.Bounds.Contains(localMouse) && audioTrimDragId == Guid.Empty
             && audioGainDragId.Length == 0 && !audioGainLineHoveredThisFrame
             && ImGui.IsMouseClicked(ImGuiMouseButton.Left)
             && (startBounds.Contains(new Vector2(localX, localY)) || endBounds.Contains(new Vector2(localX, localY)) || onClipBody))
         {
             clip.Select();
             audioTrimDragId = clip.Id;
+            audioDragMoved = false;
             audioTrimDraggingStart = onStartHandle && (!onEndHandle || Math.Abs(localX - left) <= Math.Abs(localX - right));
             audioClipDragging = !onStartHandle && !onEndHandle && onClipBody;
             audioTrimDragMouseX = mouse.X;
@@ -551,8 +602,9 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
         if (activeDrag && !MouseButtonDown(EnumMouseButton.Left))
         {
             double savedTrimEnd = Math.Abs(audioTrimDragTrimEnd - sourceDuration) < .0001 ? 0 : audioTrimDragTrimEnd;
-            clip.Commit(audioTrimDragStart, audioTrimDragTrimStart, savedTrimEnd);
-            audioTrimDragId = "";
+            if (audioDragMoved && (!audioClipDragging || dropLane != null))
+                clip.Commit(audioClipDragging ? dropLane!.Id : clip.TrackId, audioTrimDragStart, audioTrimDragTrimStart, savedTrimEnd);
+            audioTrimDragId = Guid.Empty;
             audioClipDragging = false;
         }
         else if (activeDrag)
@@ -620,6 +672,10 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
 
     private void CancelPointer()
     {
+        audioTrimDragId = Guid.Empty;
+        audioClipDragging = false;
+        audioGainDragId = "";
+        dropLane = null;
         if (!dragging) return;
         dragging = false;
         cancel();

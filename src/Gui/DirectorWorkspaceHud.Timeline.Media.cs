@@ -70,7 +70,8 @@ internal sealed partial class DirectorWorkspaceHud
             waveforms = null; waveformKey = ""; waveformFailed = false;
             waveformMarkup.Clear();
         }
-        var speakers = visible.Where(t => t.TrackType == DirectorReplayElementTrackType.VoiceAudio)
+        var speakers = visible.Where(t => t.TrackType == DirectorReplayElementTrackType.VoiceAudio
+                && !t.SpeakerId.EndsWith(":volume", StringComparison.Ordinal))
             .Select(TimelineVoiceSpeakerId).ToHashSet(StringComparer.Ordinal);
         var trackSpeakers = timeline.Tracks.ToDictionary(track => track.Id, TimelineVoiceSpeakerId);
         foreach (DirectorReplayElementKeyframe clip in timeline.ElementKeyframes.Where(frame =>
@@ -96,7 +97,19 @@ internal sealed partial class DirectorWorkspaceHud
         var token = waveformCancellation.Token;
         IReadOnlyList<DirectorReplayVoiceFrame> recordedFrames = waveformFrames ?? Array.Empty<DirectorReplayVoiceFrame>();
         DirectorReplayViewportTimeline timelineSnapshot = timeline.DeepClone();
+        timelineSnapshot.Tracks.RemoveAll(track => track.TrackType != DirectorReplayElementTrackType.VoiceAudio
+            || !speakers.Contains(TimelineVoiceSpeakerId(track)));
+        foreach (var track in timelineSnapshot.Tracks)
+        {
+            track.Enabled = true;
+            track.ParentGroupId = Guid.Empty;
+        }
         waveformKey = key; waveformStart = start; waveformEnd = end; waveformBins = bins; waveforms = null; waveformFailed = false;
+        if (speakers.Count == 0)
+        {
+            waveforms = new();
+            return;
+        }
         waveformJob = Task.Run(() =>
         {
             token.ThrowIfCancellationRequested();
@@ -269,42 +282,56 @@ internal sealed partial class DirectorWorkspaceHud
     private static string AudioClipWaveformId(string speakerId, Guid clipId)
         => speakerId + ":" + clipId.ToString("N");
 
+    private static double AudioClipSourceDuration(DirectorReplayElementKeyframe frame)
+    {
+        try { return DirectorReplayAudioFileFrames.DurationSeconds(frame.AudioAsset); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+            or InvalidDataException or OverflowException or ArgumentException) { return 0; }
+    }
+
+    private static double AudioClipLength(DirectorReplayElementKeyframe frame, double duration)
+    {
+        double trimStart = Math.Clamp(frame.AudioTrimStartSeconds, 0, duration);
+        double trimEnd = frame.AudioTrimEndSeconds > 0 ? Math.Clamp(frame.AudioTrimEndSeconds, trimStart, duration) : duration;
+        return trimEnd - trimStart;
+    }
+
     private void DrawVoiceAudioTrimHandles(DirectorReplayViewportTimeline timeline,
         DirectorReplayElementTrack track, double y, double height, double label, double width, double pixelsPerTick)
     {
         double pixelsPerSecond = pixelsPerTick * ReplayTimelineTicksPerSecond;
+        if (track.SpeakerId.EndsWith(":volume", StringComparison.Ordinal)) return;
+        var occupied = new List<DirectorAudioClipPlacement.Interval>();
         foreach (DirectorReplayElementKeyframe frame in timeline.ElementKeyframes.Where(frame =>
                      frame.TrackId == track.Id && frame.TrackType == DirectorReplayElementTrackType.VoiceAudio
                      && !string.IsNullOrWhiteSpace(frame.AudioAsset)))
         {
-            double duration;
-            try { duration = DirectorReplayAudioFileFrames.DurationSeconds(frame.AudioAsset); }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
-                or InvalidDataException or OverflowException or ArgumentException)
-            {
-                continue;
-            }
+            double duration = AudioClipSourceDuration(frame);
             if (duration <= .02) continue;
             double startX = label + (frame.TimeSeconds * ReplayTimelineTicksPerSecond - replayTimelineScrollTicks) * pixelsPerTick;
-            double endX = startX + Math.Max(.02, duration - frame.AudioTrimStartSeconds
-                - (frame.AudioTrimEndSeconds > 0 ? duration - frame.AudioTrimEndSeconds : 0)) * pixelsPerSecond;
+            double length = AudioClipLength(frame, duration);
+            occupied.Add(new(frame.Id, frame.TimeSeconds, frame.TimeSeconds + length));
+            double endX = startX + length * pixelsPerSecond;
             if (endX < label || startX > width) continue;
 
-            imGuiTimeline!.AudioTrimClip(frame.Id.ToString("N"), frame.TimeSeconds, duration,
+            imGuiTimeline!.AudioTrimClip(frame.Id, track.Id, frame.TimeSeconds, duration,
                 frame.AudioTrimStartSeconds, frame.AudioTrimEndSeconds, pixelsPerSecond,
                 startX, y + 1, Math.Max(0, width - label), Math.Max(0, height - 2),
-                (newStart, trimStart, trimEnd) =>
+                (destinationId, newStart, trimStart, trimEnd) =>
                 {
-                    DirectorReplayElementKeyframe? editable = timeline.ElementKeyframes
+                    var edited = CurrentReplayViewportTimeline();
+                    DirectorReplayElementKeyframe? editable = edited.ElementKeyframes
                         .FirstOrDefault(candidate => candidate.Id == frame.Id);
-                    if (editable is null) return;
+                    if (editable is null || !edited.Tracks.Any(t => t.Id == destinationId)) return;
+                    editable.TrackId = destinationId;
                     editable.TimeSeconds = Math.Max(0, newStart);
                     editable.AudioTrimStartSeconds = trimStart;
                     editable.AudioTrimEndSeconds = trimEnd;
-                    if (CommitReplayViewportTimeline(timeline.DeepClone()))
+                    if (CommitReplayViewportTimeline(edited))
                     {
-                        waveformKey = string.Empty;
-                        waveformMarkup.Remove(track.Id);
+                        selectedReplayElementTrackId = destinationId;
+                        selectedReplayElementKeyframeId = frame.Id;
+                        imGuiTimelineDirty = true;
                     }
                 },
                 () =>
@@ -315,6 +342,8 @@ internal sealed partial class DirectorWorkspaceHud
                 },
                 selectedReplayElementKeyframeId == frame.Id);
         }
+        imGuiTimeline!.AudioLaneBounds(track.Id, label, y, width - label, Math.Min(height, timelineLabelsBottom - y),
+            occupied.OrderBy(clip => clip.Start).ToArray(), owner.ReplayDurationSeconds);
     }
 
     private void DisposeTimelineMedia()

@@ -44,7 +44,8 @@ internal sealed partial class DirectorWorkspaceHud
         replayTimelineBounds = replay ? bounds : null;
         pathTimelineBounds = section == DirectorWorkspaceSection.Paths ? bounds : null;
         imGuiTimeline ??= new DirectorTimelineWindow(capi, ImGuiTimelineMouseDown, MoveImGuiTimelinePointer, FinishTimelinePointer,
-            ImGuiTimelineWheel, OnKeyDown, ResetWorkspacePointerInteraction, () => OnEscapePressed(), imGuiWorkspace);
+            ImGuiTimelineWheel, OnKeyDown, ResetWorkspacePointerInteraction, () => OnEscapePressed(), imGuiWorkspace)
+            { BeforeDraw = UpdateImGuiTimelineFrame };
         imGuiTimeline.Begin(panel.X, panel.Y, panel.Width, panel.Height);
         var preview = layout.Panel("preview");
         imGuiTimeline.SetResizeCorner(preview.X + preview.Width - panel.X);
@@ -383,13 +384,13 @@ internal sealed partial class DirectorWorkspaceHud
                 .TakeWhile(t => rows.Top(tracks.IndexOf(t)) - rows.Top(replayTimelineFirstVisibleTrack) < height - ReplayTimelineHeaderHeight),
             replayTimelineScrollTicks / ReplayTimelineTicksPerSecond,
             (replayTimelineScrollTicks + (width - label) / pixels) / ReplayTimelineTicksPerSecond, width - label);
-        imGuiTimeline!.PushClip(0, ReplayTimelineHeaderHeight, width, Math.Max(0, height + TimelineFooterHeight - ReplayTimelineHeaderHeight));
+        imGuiTimeline!.PushClip(0, ReplayTimelineHeaderHeight, width, Math.Max(0, height - ReplayTimelineHeaderHeight));
         for (int row = 0; row < visible; row++)
         {
             int index = replayTimelineFirstVisibleTrack + row;
             double y = ReplayTimelineHeaderHeight + rows.Top(index) - rows.Top(replayTimelineFirstVisibleTrack);
             double rowHeight = rows.Height(index);
-            if (y >= height + TimelineFooterHeight) break;
+            if (y >= height) break;
             if (index >= tracks.Count) break;
             var track = tracks[index]; string id = track.Id.ToString("N");
             bool headGroup = track.TrackType == DirectorReplayElementTrackType.PresetGroup

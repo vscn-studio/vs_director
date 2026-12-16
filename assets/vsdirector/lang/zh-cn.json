@@ -1,4 +1,5 @@
 {
+  "voice-track-full": "所选音轨没有足够的空位放置此片段。",
   "workspace-about": "关于",
   "about-installed-version": "已安装 · v{0}",
   "about-contributors": "贡献者",
