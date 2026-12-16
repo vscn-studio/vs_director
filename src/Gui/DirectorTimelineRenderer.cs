@@ -57,6 +57,11 @@ internal static class DirectorTimelineRenderer
         Vector2 origin, float scale, string classes, string text, string icon, double x, double y,
         double width, double height)
     {
+        // Shape commands are assembled by several legacy timeline views. Keep the
+        // renderer resilient to nullable labels from older replay/path data.
+        classes ??= string.Empty;
+        text ??= string.Empty;
+        icon ??= string.Empty;
         Vector2 min = origin + new Vector2((float)x, (float)y) * scale;
         Vector2 max = min + new Vector2((float)width, (float)height) * scale;
         uint fill = ShapeColor(classes);
@@ -89,8 +94,9 @@ internal static class DirectorTimelineRenderer
         }
         string resolvedIcon = DirectorImGuiIcons.Get(icon);
         string resolvedText = resolvedIcon.Length > 0 ? resolvedIcon : text;
-        Vector2 size = ImGui.CalcTextSize(resolvedText);
-        if (textOnly || !string.IsNullOrWhiteSpace(text))
+        // This ImGui.NET build throws while converting an empty span to UTF-8.
+        Vector2 size = resolvedText.Length == 0 ? Vector2.Zero : ImGui.CalcTextSize(resolvedText);
+        if (resolvedText.Length > 0 && (textOnly || !string.IsNullOrWhiteSpace(text)))
         {
             Vector2 position = min + new Vector2(4 * scale, MathF.Max(0, (max.Y - min.Y - size.Y) * .5f));
             if (resolvedIcon.Length > 0) position.X = min.X + (max.X - min.X - size.X) * .5f;

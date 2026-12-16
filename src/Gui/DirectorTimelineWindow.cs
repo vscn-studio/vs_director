@@ -148,7 +148,8 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
 
     internal void Shape(string id, string classes, double x, double y, double w, double h,
         string text = "", string icon = "", string title = "")
-        => commands.Add(new ShapeCommand(id, classes, text, icon, title, x, y, w, h));
+        => commands.Add(new ShapeCommand(id ?? string.Empty, classes ?? string.Empty,
+            text ?? string.Empty, icon ?? string.Empty, title ?? string.Empty, x, y, w, h));
 
     internal void Waveform(string id, double x, double y, double w, double h,
         float[] magnitudes)
@@ -410,17 +411,20 @@ internal sealed class DirectorTimelineWindow : DirectorImGuiDialog
 
     private void DrawShape(ImDrawListPtr draw, Vector2 origin, ShapeCommand shape)
     {
-        var rendered = DirectorTimelineRenderer.DrawShape(draw, origin, Scale, shape.Classes, shape.Text,
-            shape.Icon, shape.X, shape.Y, shape.Width, shape.Height);
+        string classes = shape.Classes ?? string.Empty;
+        string text = shape.Text ?? string.Empty;
+        string title = shape.Title ?? string.Empty;
+        var rendered = DirectorTimelineRenderer.DrawShape(draw, origin, Scale, classes, text,
+            shape.Icon ?? string.Empty, shape.X, shape.Y, shape.Width, shape.Height);
         Vector2 min = rendered.Min, max = rendered.Max, size = rendered.TextSize;
-        bool textOnly = shape.Classes.Contains("timeline-track-name", StringComparison.Ordinal)
-            || shape.Classes.Contains("timeline-track-icon", StringComparison.Ordinal)
-            || shape.Classes.Contains("timeline-ruler-label", StringComparison.Ordinal)
-            || shape.Classes.Contains("timeline-interval-label", StringComparison.Ordinal);
-        if (textOnly || !string.IsNullOrWhiteSpace(shape.Text))
+        bool textOnly = classes.Contains("timeline-track-name", StringComparison.Ordinal)
+            || classes.Contains("timeline-track-icon", StringComparison.Ordinal)
+            || classes.Contains("timeline-ruler-label", StringComparison.Ordinal)
+            || classes.Contains("timeline-interval-label", StringComparison.Ordinal);
+        if (textOnly || !string.IsNullOrWhiteSpace(text))
         {
-            string tooltip = shape.Title.Length > 0 ? shape.Title : shape.Text;
-            if (tooltip.Length > 0 && (shape.Title.Length > 0 || size.X > max.X - min.X - 8 * Scale) && !shape.Classes.Contains("timeline-ruler-label", StringComparison.Ordinal)
+            string tooltip = title.Length > 0 ? title : text;
+            if (tooltip.Length > 0 && (title.Length > 0 || size.X > max.X - min.X - 8 * Scale) && !classes.Contains("timeline-ruler-label", StringComparison.Ordinal)
                 && ImGui.IsWindowHovered() && ImGui.IsMouseHoveringRect(min, max))
                 DirectorImGuiTooltip.Show(tooltip);
         }

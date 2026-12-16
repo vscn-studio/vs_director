@@ -3,6 +3,30 @@ using ImGuiNET;
 
 internal static partial class DirectorImGuiProbe
 {
+    internal static unsafe void CheckTimelineEmptyText()
+    {
+        nint context = ImGui.CreateContext();
+        try
+        {
+            var io = ImGui.GetIO();
+            io.NativePtr->IniFilename = null;
+            io.DisplaySize = new Vector2(800, 600);
+            io.DeltaTime = 1f / 60;
+            io.Fonts.AddFontDefault();
+            io.Fonts.GetTexDataAsRGBA32(out nint _, out int _, out int _);
+            ImGui.NewFrame();
+            var draw = ImGui.GetBackgroundDrawList();
+            var renderer = typeof(VSDirector.VSDirectorModSystem).Assembly.GetType("VSDirector.Gui.DirectorTimelineRenderer", true)!;
+            var method = HarmonyLib.AccessTools.Method(renderer, "DrawShape")!;
+            foreach (string? text in new string?[] { null, "" })
+            foreach (string? classes in new string?[] { null, "timeline-track-name", "timeline-row" })
+                method.Invoke(null, [draw, Vector2.Zero, 1f, classes, text, null, 0d, 0d, 100d, 24d]);
+            ImGui.Render();
+            Console.WriteLine("PASS timeline shape rendering with null and empty text");
+        }
+        finally { ImGui.DestroyContext(context); }
+    }
+
     private static unsafe void CheckIconQuads(ImFontPtr font, Dictionary<string, string> icons, int atlasWidth, int atlasHeight)
     {
         var io = ImGui.GetIO();
@@ -63,6 +87,17 @@ internal static partial class DirectorImGuiProbe
                 if (width < 18 || width > 26 || Math.Abs(VisibleCenter(top, bottom, tex, tw, th) - 300 - 12 * scale) > .01f)
                     throw new Exception("Timeline diamond is too small or off center.");
             }
+            // Old Replay/Path data may contain null labels. It must not abort
+            // the workspace draw callback and hide the surrounding tool windows.
+            Vintagestory.API.Config.RuntimeEnv.GUIScale = 1;
+            object nullTextShape = Activator.CreateInstance(shapeType,
+                ["null-text", null!, null!, null!, null!, 0d, 0d, 120d, 24d])!;
+            HarmonyLib.AccessTools.Method(timelineType, "DrawShape")!
+                .Invoke(timeline, [draw, new Vector2(300, 100), nullTextShape]);
+            object emptyTextShape = Activator.CreateInstance(shapeType,
+                ["empty-text", "timeline-track-name", "", "", "", 0d, 0d, 120d, 24d])!;
+            HarmonyLib.AccessTools.Method(timelineType, "DrawShape")!
+                .Invoke(timeline, [draw, new Vector2(300, 100), emptyTextShape]);
         }
         finally { Vintagestory.API.Config.RuntimeEnv.GUIScale = savedScale; }
         ImGui.PopFont();

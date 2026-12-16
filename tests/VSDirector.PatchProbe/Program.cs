@@ -20,6 +20,11 @@ using VSDirector.Networking;
 using ProtoBuf;
 
 const string harmonyId = "vscn.vsdirector.patch-probe";
+if (args.Contains("--timeline-empty-text"))
+{
+    DirectorImGuiProbe.CheckTimelineEmptyText();
+    return 0;
+}
 if (args.Contains("--imgui-komet"))
 {
     DirectorImGuiProbe.CheckKometShader();
