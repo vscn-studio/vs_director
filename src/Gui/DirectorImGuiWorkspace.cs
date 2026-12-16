@@ -12,7 +12,8 @@ internal sealed partial class DirectorImGuiWorkspace(ICoreClientAPI api) : ImGui
     private readonly List<Action> panels = new();
     private readonly List<Action> creationPanels = new();
     internal bool CreationMode { get; private set; }
-    private string lastCreationDrawError = "";
+    private string lastWorkspaceDrawError = "";
+    private bool loggedWorkspaceDraw;
     internal void AddCreation(Action draw) => creationPanels.Add(draw);
     internal void RemoveCreation(Action draw) => creationPanels.Remove(draw);
     internal void SetCreationMode(bool enabled)
@@ -62,27 +63,33 @@ internal sealed partial class DirectorImGuiWorkspace(ICoreClientAPI api) : ImGui
     protected override CallbackGUIStatus Draw(float deltaSeconds)
     {
         if (!Opened) return DrawStatus();
-        if (CreationMode)
+        try
         {
-            try
+            var status = CreationMode ? DrawCreationHost() : DrawWorkspaceHost();
+            lastWorkspaceDrawError = "";
+            if (!loggedWorkspaceDraw)
             {
-                var status = DrawCreationHost();
-                lastCreationDrawError = "";
-                return status;
+                loggedWorkspaceDraw = true;
+                ClientApi.Logger.Notification("VS Director: ImGui workspace draw callback is active.");
             }
-            catch (Exception exception)
-            {
-                string message = exception.GetBaseException().Message;
-                if (!string.Equals(lastCreationDrawError, message, StringComparison.Ordinal))
-                {
-                    lastCreationDrawError = message;
-                    ClientApi.Logger.Error("VS Director: creation workspace ImGui draw failed: {0}", exception);
-                }
-                ImGui.GetForegroundDrawList().AddText(new System.Numerics.Vector2(18, 18), 0xffff6060,
-                    $"VS Director 创作工作台绘制失败: {message}");
-                return CallbackGUIStatus.DontGrabMouse;
-            }
+            return status;
         }
+        catch (Exception exception)
+        {
+            string message = exception.GetBaseException().Message;
+            if (!string.Equals(lastWorkspaceDrawError, message, StringComparison.Ordinal))
+            {
+                lastWorkspaceDrawError = message;
+                ClientApi.Logger.Error("VS Director: ImGui workspace draw failed: {0}", exception);
+            }
+            ImGui.GetForegroundDrawList().AddText(new System.Numerics.Vector2(18, 18), 0xffff6060,
+                $"VS Director 工作台绘制失败: {message}");
+            return CallbackGUIStatus.DontGrabMouse;
+        }
+    }
+
+    private CallbackGUIStatus DrawWorkspaceHost()
+    {
         using var font = DirectorImGuiRuntime.UseFont(dialog: false);
         ImGui.GetIO().ConfigFlags |= ImGuiConfigFlags.DockingEnable;
         // ImGui's display size is the coordinate space used by the current
