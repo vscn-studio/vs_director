@@ -6,7 +6,6 @@ using ImGuiNET;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.Config;
-using Vintagestory.API.Util;
 
 namespace VSDirector.Gui;
 
@@ -286,7 +285,28 @@ internal sealed class DirectorAboutDialog(ICoreClientAPI api)
     private void OpenWebLink(string target)
     {
         if (!Uri.TryCreate(target, UriKind.Absolute, out var url) || url.Scheme is not ("https" or "http")) return;
-        try { NetUtil.OpenUrlInBrowser(url.AbsoluteUri); }
+        try
+        {
+            Type apiType = typeof(ICoreClientAPI);
+            System.Reflection.PropertyInfo? platformProperty = apiType.GetProperty("PlatformUtils")
+                ?? apiType.GetProperty("Forms");
+            object? platform = platformProperty?.GetValue(ClientApi);
+            System.Reflection.MethodInfo? openInBrowser = platform?.GetType().GetMethod(
+                "OpenWithDefaultWebBrowser", [typeof(string)]);
+            if (openInBrowser is not null)
+            {
+                openInBrowser.Invoke(platform, [url.AbsoluteUri]);
+                return;
+            }
+
+            Type? netUtil = apiType.Assembly.GetType("Vintagestory.API.Util.NetUtil");
+            System.Reflection.MethodInfo? legacyOpen = netUtil?.GetMethod(
+                "OpenUrlInBrowser", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static,
+                [typeof(string)]);
+            if (legacyOpen is null)
+                throw new MissingMethodException("Vintage Story does not provide a browser-opening API.");
+            legacyOpen.Invoke(null, [url.AbsoluteUri]);
+        }
         catch (Exception e) { ClientApi.Logger.Warning("VS Director: could not open {0}: {1}", url, e.Message); }
     }
 
