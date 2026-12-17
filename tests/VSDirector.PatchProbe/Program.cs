@@ -24,6 +24,7 @@ if (args.Contains("--replay-capture"))
 {
     DirectorReplayCaptureChecks.Run();
     DirectorReplayInventoryCaptureChecks.Run();
+    DirectorReplayAnimationSnapshotChecks.Run();
     return 0;
 }
 if (args.Contains("--obs-performance"))
@@ -1973,10 +1974,12 @@ try
         "environment.OverrideFog",
         "camera.OverrideFov",
         "camera.Fov",
+        "camera.AvoidOcclusion",
         "camera.OverrideNearClip",
         "particles.ShowParticles",
         "audio.MasterVolume",
-        "composition.RuleOfThirds"
+        "composition.RuleOfThirds",
+        "composition.VerticalGuide"
     };
     if (requiredVisibleReplayVisuals.Any(item => !visibleReplayVisuals.Contains(item))
         || visibleReplayVisuals.Any(item =>
@@ -1984,7 +1987,7 @@ try
             || item.StartsWith("liquids.", StringComparison.Ordinal)
             || item.StartsWith("animations.", StringComparison.Ordinal)
             || item.StartsWith("advanced.", StringComparison.Ordinal))
-        || visibleReplayVisuals.Count != 44)
+        || visibleReplayVisuals.Count != 46)
     {
         throw new InvalidOperationException(
             "Replay visual sidebar is missing a practical setting or still exposes low-level settings.");
@@ -5931,7 +5934,7 @@ try
         });
     object? capturedAnimationResult = captureAnimationStates.Invoke(
         null,
-        new object[] { unreadyAnimationManager, false });
+        new object?[] { unreadyAnimationManager, false, null });
     DirectorReplayAnimationSample[] capturedAnimations =
         ((IEnumerable<DirectorReplayAnimationSample>?)capturedAnimationResult)?.ToArray()
         ?? throw new InvalidOperationException("Replay animation capture returned no collection.");
@@ -5953,7 +5956,7 @@ try
     DirectorReplayAnimationSample[] layeredCapturedAnimations =
         ((IEnumerable<DirectorReplayAnimationSample>?)captureAnimationStates.Invoke(
             null,
-            new object[] { unreadyAnimationManager, false }))?.ToArray()
+            new object?[] { unreadyAnimationManager, false, null }))?.ToArray()
         ?? Array.Empty<DirectorReplayAnimationSample>();
     if (layeredCapturedAnimations.Length != 2)
     {
@@ -6044,11 +6047,12 @@ try
     DirectorReplayAnimationSample[] mergedPlayerAnimations =
         ((IEnumerable<DirectorReplayAnimationSample>?)captureAnimationStatesFromManagers.Invoke(
             null,
-            new object[]
+            new object?[]
             {
                 firstPersonAnimationManager,
                 thirdPersonAnimationManager,
-                true
+                true,
+                null
             }))?.ToArray()
         ?? Array.Empty<DirectorReplayAnimationSample>();
     DirectorReplayAnimationSample? mergedWalk = mergedPlayerAnimations.SingleOrDefault(state =>
@@ -7032,7 +7036,7 @@ try
 
     var poisonSamples = (DirectorReplayList<DirectorReplayActorSample>)typeof(DirectorReplayList<DirectorReplayActorSample>)
         .GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance).Single().Invoke([
-            1, new System.Func<int, DirectorReplayActorSample>(_ => throw new Exception("Audio export read actor payload")), null]);
+            1, new System.Func<int, DirectorReplayActorSample>(_ => throw new Exception("Audio export read actor payload")), null, null]);
     var voiceSourceDocument = new DirectorReplayDocument { Actors = [new() { Samples = poisonSamples }], VoiceFrames = [new() { Pcm16 = [1, 2] }] };
     var voiceOnly = (DirectorReplayDocument)AccessTools.Method(replayAudioExporter, "CreateVoiceSource").Invoke(null, [voiceSourceDocument])!;
     if (voiceOnly.Actors.Count != 0 || !ReferenceEquals(voiceOnly.VoiceFrames, voiceSourceDocument.VoiceFrames)
@@ -7409,25 +7413,39 @@ try
     }
     Console.WriteLine("PASS replay clothing skin allocation and atlas cleanup lifecycle");
 
-    Type blockEntityRound = replayManager.GetNestedType(
-        "BlockEntityCaptureRound",
+    Type pausedBlockBatch = replayManager.GetNestedType(
+        "PausedBlockResyncBatch",
         BindingFlags.NonPublic)
-        ?? throw new InvalidOperationException("Replay block-entity capture round was not found.");
-    ConstructorInfo blockEntityRoundConstructor = blockEntityRound.GetConstructor(
-        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-        binder: null,
-        new[] { typeof(DirectorReplayChunkSnapshot[]), typeof(double) },
-        modifiers: null)
-        ?? throw new InvalidOperationException("Replay block-entity capture timestamp constructor was not found.");
-    object blockEntityRoundInstance = blockEntityRoundConstructor.Invoke(
-        new object[] { Array.Empty<DirectorReplayChunkSnapshot>(), 12.5d });
-    double captureTime = (double)(blockEntityRound.GetProperty("TimeSeconds")?.GetValue(blockEntityRoundInstance)
-        ?? throw new InvalidOperationException("Replay block-entity capture timestamp was not found."));
+        ?? throw new InvalidOperationException("Replay paused block batch was not found.");
+    Type blockKey = replayManager.GetNestedType("BlockKey", BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("Replay block key was not found.");
+    object batch = Activator.CreateInstance(pausedBlockBatch, Array.CreateInstance(blockKey, 0), 12.5d)
+        ?? throw new InvalidOperationException("Replay paused block batch could not be created.");
+    double captureTime = (double)(pausedBlockBatch.GetProperty("TimeSeconds")?.GetValue(batch)
+        ?? throw new InvalidOperationException("Replay paused block timestamp was not found."));
     if (Math.Abs(captureTime - 12.5d) > 0.000001d)
     {
-        throw new InvalidOperationException("Replay block-entity capture did not retain its resume timestamp.");
+        throw new InvalidOperationException("Replay paused block batch did not retain its resume timestamp.");
     }
-    Console.WriteLine("PASS replay pause visibility ledger and block-entity timestamp");
+    // Both updates and removals in a multi-tick scan must use the time of observation.
+    MethodInfo processBlockEntityCapture = replayManager.GetMethod(
+        "ProcessBlockEntityCapture", BindingFlags.Instance | BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("Replay block-entity scanner was not found.");
+    MethodInfo captureBlockEvent = replayManager.GetMethod(
+        "CaptureBlockEvent", BindingFlags.Instance | BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("Replay block event capture was not found.");
+    IReadOnlyList<CodeInstruction> scan = PatchProcessor.GetCurrentInstructions(processBlockEntityCapture);
+    int observedEvents = 0;
+    for (int index = 1; index < scan.Count; index++)
+    {
+        if (!scan[index].Calls(captureBlockEvent)) continue;
+        if (!scan[index - 1].LoadsField(recordingElapsedSeconds))
+            throw new InvalidOperationException("Replay block-entity scan backdated its observation.");
+        observedEvents++;
+    }
+    if (observedEvents != 2)
+        throw new InvalidOperationException("Replay block-entity scan must capture both updates and removals.");
+    Console.WriteLine("PASS replay pause visibility ledger, resume and block-entity observation timestamps");
 
     Type replaySerialization = typeof(VSDirectorModSystem).Assembly.GetType(
         "VSDirector.Replay.DirectorReplaySerialization",

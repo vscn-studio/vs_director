@@ -8,7 +8,6 @@ internal sealed partial class DirectorReplayManager
 {
     private readonly Dictionary<EntityPlayer, PlayerInventoryCapture> inventoryCaptures = new(ReferenceEqualityComparer.Instance);
     private readonly List<EntityPlayer> expiredInventoryCaptures = new();
-    private EntityPlayer? capturingInventoryFor;
     private bool verifyInventoryBoundary;
 
     private void CaptureInventoryBoundaryFrame(double time)
@@ -18,8 +17,7 @@ internal sealed partial class DirectorReplayManager
         finally { verifyInventoryBoundary = false; }
     }
 
-    private void CapturePlayerInventory(EntityPlayer? player, DirectorReplayActorSample sample,
-        DirectorReplayActorSample? previous)
+    private void CapturePlayerInventory(EntityPlayer? player, DirectorReplayActorSample sample, bool recordingPose)
     {
         if (player is null) return;
         var right = player.RightHandItemSlot;
@@ -28,21 +26,21 @@ internal sealed partial class DirectorReplayManager
         var equipment = manager?.GetOwnInventory("character");
         var backpack = manager?.GetOwnInventory("backpack");
         // Standalone actions and preview ghosts have no recording lifecycle.
-        if (!ReferenceEquals(capturingInventoryFor, player))
+        if (!recordingPose)
         {
-            sample.RightHandItem = SerializeCaptureItem(right?.Itemstack, previous?.RightHandItem);
-            sample.LeftHandItem = SerializeCaptureItem(left?.Itemstack, previous?.LeftHandItem);
-            sample.EquipmentItems = SerializeCaptureInventory(equipment, previous?.EquipmentItems);
-            sample.BackpackItems = SerializeCaptureInventory(backpack, previous?.BackpackItems);
+            sample.RightHandItem = SerializeCaptureItem(right?.Itemstack, null);
+            sample.LeftHandItem = SerializeCaptureItem(left?.Itemstack, null);
+            sample.EquipmentItems = SerializeCaptureInventory(equipment, null);
+            sample.BackpackItems = SerializeCaptureInventory(backpack, null);
             return;
         }
         if (!inventoryCaptures.TryGetValue(player, out var watch))
             inventoryCaptures.Add(player, watch = new PlayerInventoryCapture());
         watch.LastCapture = sample.TimeSeconds;
-        sample.RightHandItem = watch.Right.ReadHand(this, right, previous?.RightHandItem, sample.TimeSeconds);
-        sample.LeftHandItem = watch.Left.ReadHand(this, left, previous?.LeftHandItem, sample.TimeSeconds);
-        sample.EquipmentItems = watch.Equipment.ReadSlots(this, equipment, previous?.EquipmentItems, sample.TimeSeconds);
-        sample.BackpackItems = watch.Backpack.ReadSlots(this, backpack, previous?.BackpackItems, sample.TimeSeconds);
+        sample.RightHandItem = watch.Right.ReadHand(this, right, sample.TimeSeconds);
+        sample.LeftHandItem = watch.Left.ReadHand(this, left, sample.TimeSeconds);
+        sample.EquipmentItems = watch.Equipment.ReadSlots(this, equipment, sample.TimeSeconds);
+        sample.BackpackItems = watch.Backpack.ReadSlots(this, backpack, sample.TimeSeconds);
     }
 
     private void ReleaseInventoryCapture(Entity entity)
@@ -88,6 +86,7 @@ internal sealed partial class DirectorReplayManager
         {
             internal ItemStack? Stack;
             internal object? Attributes;
+            internal byte[]? Data;
             internal int Id, Quantity, AttributeCount, Dirty;
             internal EnumItemClass Class;
             internal double VerifyAfter;
@@ -97,6 +96,7 @@ internal sealed partial class DirectorReplayManager
         private ItemSlot? hand;
         private int handSlotId = -1;
         private SlotState[] slots = [];
+        private List<byte[]> slotView = new();
         private int cursor;
 
         private void Bind(IInventory? next, ItemSlot? selected, int count)
@@ -106,6 +106,8 @@ internal sealed partial class DirectorReplayManager
             hand = selected;
             inventory = next;
             slots = new SlotState[count];
+            slotView = new List<byte[]>(count);
+            for (int i = 0; i < count; i++) slotView.Add(Array.Empty<byte>());
             if (inventory is null) return;
             handSlotId = hand is null ? -1 : inventory.GetSlotId(hand);
             inventory.SlotModified += Invalidate;
@@ -124,39 +126,30 @@ internal sealed partial class DirectorReplayManager
             else foreach (ref var state in current.AsSpan()) Interlocked.Exchange(ref state.Dirty, 1);
         }
 
-        internal byte[] ReadHand(DirectorReplayManager owner, ItemSlot? selected, byte[]? previous, double time)
+        internal byte[] ReadHand(DirectorReplayManager owner, ItemSlot? selected, double time)
         {
             Bind(selected?.Inventory, selected, 1);
-            return ReadSlot(owner, 0, selected?.Itemstack, previous, time, verify: true);
+            return ReadSlot(owner, 0, selected?.Itemstack, time, verify: true);
         }
 
-        internal List<byte[]> ReadSlots(DirectorReplayManager owner, IInventory? current, List<byte[]>? previous, double time)
+        internal List<byte[]> ReadSlots(DirectorReplayManager owner, IInventory? current, double time)
         {
             int count = current?.Count ?? 0;
             Bind(current, null, count);
-            List<byte[]>? changed = previous?.Count == count ? null : new List<byte[]>(count);
             // Rotate the verification window. Dirty slots, replaced stacks and
             // final samples bypass it, even if many items changed together.
             int start = cursor;
             cursor = count == 0 ? 0 : (cursor + 2) % count;
             for (int i = 0; i < count; i++)
             {
-                byte[]? old = previous is not null && i < previous.Count ? previous[i] : null;
                 int distance = i - start;
                 if (distance < 0) distance += count;
-                byte[] data = ReadSlot(owner, i, current![i]?.Itemstack, old, time, distance < 2);
-                if (changed is null && !ReferenceEquals(old, data))
-                {
-                    changed = new List<byte[]>(count);
-                    for (int j = 0; j < i; j++) changed.Add(previous![j]);
-                }
-                changed?.Add(data);
+                slotView[i] = ReadSlot(owner, i, current![i]?.Itemstack, time, distance < 2);
             }
-            return changed ?? previous!;
+            return slotView;
         }
 
-        private byte[] ReadSlot(DirectorReplayManager owner, int index, ItemStack? stack, byte[]? previous,
-            double time, bool verify)
+        private byte[] ReadSlot(DirectorReplayManager owner, int index, ItemStack? stack, double time, bool verify)
         {
             ref var state = ref slots[index];
             if (stack is null)
@@ -167,13 +160,22 @@ internal sealed partial class DirectorReplayManager
             bool dirty = Interlocked.Exchange(ref state.Dirty, 0) != 0;
             var attributes = stack.Attributes;
             int count = attributes?.Count ?? 0;
-            if (!dirty && !owner.verifyInventoryBoundary && previous is { Length: > 0 }
+            if (!dirty && !owner.verifyInventoryBoundary && state.Data is not null
                 && ReferenceEquals(state.Stack, stack) && state.Quantity == stack.StackSize
                 && state.Class == stack.Class && state.Id == stack.Id
                 && ReferenceEquals(state.Attributes, attributes) && count == state.AttributeCount
                 && (count == 0 || !verify || time < state.VerifyAfter))
-                return previous;
+                return state.Data;
 
+            bool sameItem = ReferenceEquals(state.Stack, stack) && state.Class == stack.Class && state.Id == stack.Id;
+            byte[] data = owner.SerializeCaptureItem(stack, state.Data);
+            // A failed mod serializer is not a slot removal. Keep the last
+            // confirmed state for this item and retry even without a notification.
+            if (data.Length == 0)
+            {
+                Interlocked.Exchange(ref state.Dirty, 1);
+                return sameItem && state.Data is not null ? state.Data : Array.Empty<byte>();
+            }
             state.Stack = stack;
             state.Quantity = stack.StackSize;
             state.Id = stack.Id;
@@ -182,7 +184,8 @@ internal sealed partial class DirectorReplayManager
             state.AttributeCount = count;
             // Mods can edit nested attributes without marking the slot dirty.
             state.VerifyAfter = time + (hand is null ? .25d : .1d);
-            return owner.SerializeCaptureItem(stack, previous);
+            state.Data = data;
+            return data;
         }
 
         public void Dispose()
@@ -195,6 +198,7 @@ internal sealed partial class DirectorReplayManager
             inventory = null;
             hand = null;
             slots = [];
+            slotView.Clear();
             cursor = 0;
         }
     }

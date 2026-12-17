@@ -77,11 +77,13 @@ internal static partial class DirectorImGuiProbe
             };
         });
         var events = ProbeDispatchProxy.Create<IClientEventAPI>((m, _) => ProbeDispatchProxy.DefaultValue(m.ReturnType));
+        var logger = ProbeDispatchProxy.Create<ILogger>((m, _) => ProbeDispatchProxy.DefaultValue(m.ReturnType));
         var api = ProbeDispatchProxy.Create<ICoreClientAPI>((m, _) => m.Name switch
         {
             "get_ModLoader" => loader,
             "get_Render" => render,
             "get_Event" => events,
+            "get_Logger" => logger,
             "GetOrCreateDataPath" => probeData,
             _ => ProbeDispatchProxy.DefaultValue(m.ReturnType)
         });
@@ -115,7 +117,6 @@ internal static partial class DirectorImGuiProbe
                 throw new Exception("Icon-only button captions contain horizontal whitespace.");
             if (atlasWidth > 8192 || atlasHeight > 8192) throw new Exception("Game/icon font atlas is too large.");
 
-            var logger = ProbeDispatchProxy.Create<ILogger>((m, _) => ProbeDispatchProxy.DefaultValue(m.ReturnType));
             AccessTools.Property(typeof(GamePaths), nameof(GamePaths.AssetsPath)).SetValue(null, Path.Combine(gamePath, "assets"));
             Lang.PreLoad(logger, Path.Combine(gamePath, "assets"), "zh-cn");
             var translations = Lang.AvailableLanguages[Lang.CurrentLocale].GetAllEntries();

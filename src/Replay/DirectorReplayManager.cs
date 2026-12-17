@@ -1,4 +1,5 @@
 using VSDirector.Compatibility;
+using System.Buffers;
 using System.IO;
 using System.Collections;
 using System.Diagnostics;
@@ -55,6 +56,7 @@ internal readonly record struct DirectorReplayPreloadEditorState(
 
 internal sealed partial class DirectorReplayManager : IDisposable
 {
+    private static readonly StringComparer ActiveAnimationCaptureComparer = StringComparer.OrdinalIgnoreCase;
     private const double TimeEpsilon = 0.000001d;
     private const int PendingBlockChangesPerTick = 64;
     private const int EntityStateCapturesPerTick = 8;
@@ -126,8 +128,6 @@ internal sealed partial class DirectorReplayManager : IDisposable
     private DirectorReplayStore? store;
     private DirectorReplayDocument? recording;
     private ReplayRecordingSession? recordingSession;
-    private readonly Dictionary<DirectorReplayActorTrack, DirectorReplayActorSample> recordingLatestSamples =
-        new(ReferenceEqualityComparer.Instance);
     private Dictionary<string, DirectorReplayActorTrack>? recordingActors;
     private readonly Dictionary<long, RecordingActorBinding> recordingEntityActors = new();
     private readonly Dictionary<string, string> recordingReusableActorTypes = new(StringComparer.Ordinal);
@@ -2014,7 +2014,6 @@ internal sealed partial class DirectorReplayManager : IDisposable
             recording = document;
         }
         recordingSession = new ReplayRecordingSession(document);
-        recordingLatestSamples.Clear();
         CaptureAlreadyPlayingLoadedSounds();
         pendingEntityStateCaptures.Clear();
         pendingBlockEntityCapture = null;
@@ -2226,7 +2225,6 @@ internal sealed partial class DirectorReplayManager : IDisposable
                         wasPaused,
                         frozenSession);
                     recordingSession = null;
-                    recordingLatestSamples.Clear();
                     ClearRecordingState();
                 }
             }
@@ -7378,18 +7376,17 @@ internal sealed partial class DirectorReplayManager : IDisposable
         entity.OnEntityDespawn(new EntityDespawnData { Reason = EnumDespawnReason.Removed });
     }
 
-    private DirectorReplayActorSample CaptureSample(Entity entity, double timeSeconds, DirectorReplayActorSample? previous = null)
+    private DirectorReplayActorSample CaptureSample(Entity entity, double timeSeconds, ActorCaptureScratch? scratch = null)
     {
         EntityPlayer? player = entity as EntityPlayer;
         List<DirectorReplayAnimationSample> animationStates = player is not null
             ? CaptureAnimationStatesFromManagers(
                 player.AnimManager,
                 player.TpAnimManager,
-                normalizePlayerCodes: true)
+                normalizePlayerCodes: true, scratch)
             : CaptureAnimationStates(
                 entity.AnimManager,
-                normalizePlayerCodes: false);
-        List<string> animations = animationStates.Select(state => state.Code).ToList();
+                normalizePlayerCodes: false, scratch?.Primary);
         EntityAgent? agent = entity as EntityAgent;
         long nowMilliseconds = game.InWorldEllapsedMs;
         ReplayRenderedPose? renderedPose = renderedCapturePoses.TryGetValue(entity.EntityId, out ReplayRenderedPose pose)
@@ -7402,52 +7399,50 @@ internal sealed partial class DirectorReplayManager : IDisposable
         float capturedHeadYaw = renderedPose?.HeadYaw ?? entity.Pos.HeadYaw;
         float capturedHeadPitch = renderedPose?.HeadPitch ?? entity.Pos.HeadPitch;
         float capturedBodyYaw = renderedPose?.BodyYaw ?? agent?.BodyYaw ?? entity.Pos.Yaw;
-        DirectorReplayActorSample sample = new()
-        {
-            TimeSeconds = timeSeconds,
-            X = renderedPose?.X ?? entity.Pos.X,
-            Y = renderedPose?.Y ?? entity.Pos.Y,
-            Z = renderedPose?.Z ?? entity.Pos.Z,
-            Dimension = renderedPose?.Dimension ?? entity.Pos.Dimension,
-            Yaw = renderedPose?.Yaw ?? entity.Pos.Yaw,
-            Pitch = renderedPose?.Pitch ?? entity.Pos.Pitch,
-            Roll = renderedPose?.Roll ?? entity.Pos.Roll,
-            HeadYaw = capturedHeadYaw,
-            HeadPitch = capturedHeadPitch,
-            BodyYaw = capturedBodyYaw,
-            HasThirdPersonPose = hasRecordedThirdPersonPose,
-            ThirdPersonBodyYaw = hasRecordedThirdPersonPose ? capturedBodyYaw : 0f,
-            ThirdPersonHeadYaw = hasRecordedThirdPersonPose ? capturedHeadYaw : 0f,
-            ThirdPersonHeadPitch = hasRecordedThirdPersonPose ? capturedHeadPitch : 0f,
-            HasMotion = true,
-            MotionX = entity.Pos.Motion.X,
-            MotionY = entity.Pos.Motion.Y,
-            MotionZ = entity.Pos.Motion.Z,
-            HasRenderState = true,
-            OnGround = entity.OnGround,
-            FeetInLiquid = entity.FeetInLiquid,
-            Swimming = entity.Swimming,
-            ClimbingOnFace = entity.ClimbingOnFace?.Code ?? string.Empty,
-            LocalEyePosX = entity.LocalEyePos.X,
-            LocalEyePosY = entity.LocalEyePos.Y,
-            LocalEyePosZ = entity.LocalEyePos.Z,
-            SelectionBoxY2 = entity.SelectionBox.Y2,
-            CollisionBoxY2 = entity.CollisionBox.Y2,
-            HasAgentState = agent is not null,
-            BodyYawServer = agent?.BodyYawServer ?? 0f,
-            HasPlayerState = player is not null,
-            HasPlayerPostureState = player is not null,
-            CanStandUp = player?.PrevFrameCanStandUp ?? true,
-            Controls = agent?.Controls.ToInt() ?? 0,
-            ServerControls = agent?.ServerControls.ToInt() ?? 0,
-            HandUse = (int)(player?.Controls.HandUse ?? EnumHandInteract.None),
-            ServerHandUse = (int)(player?.ServerControls.HandUse ?? EnumHandInteract.None),
-            WalkYaw = player?.WalkYaw ?? 0f,
-            WalkPitch = player?.WalkPitch ?? 0f,
-            Animations = animations,
-            AnimationStates = animationStates
-        };
-        CapturePlayerInventory(player, sample, previous);
+        DirectorReplayActorSample sample = scratch?.Prepare() ?? new();
+        sample.TimeSeconds = timeSeconds;
+        sample.X = renderedPose?.X ?? entity.Pos.X;
+        sample.Y = renderedPose?.Y ?? entity.Pos.Y;
+        sample.Z = renderedPose?.Z ?? entity.Pos.Z;
+        sample.Dimension = renderedPose?.Dimension ?? entity.Pos.Dimension;
+        sample.Yaw = renderedPose?.Yaw ?? entity.Pos.Yaw;
+        sample.Pitch = renderedPose?.Pitch ?? entity.Pos.Pitch;
+        sample.Roll = renderedPose?.Roll ?? entity.Pos.Roll;
+        sample.HeadYaw = capturedHeadYaw;
+        sample.HeadPitch = capturedHeadPitch;
+        sample.BodyYaw = capturedBodyYaw;
+        sample.HasThirdPersonPose = hasRecordedThirdPersonPose;
+        sample.ThirdPersonBodyYaw = hasRecordedThirdPersonPose ? capturedBodyYaw : 0f;
+        sample.ThirdPersonHeadYaw = hasRecordedThirdPersonPose ? capturedHeadYaw : 0f;
+        sample.ThirdPersonHeadPitch = hasRecordedThirdPersonPose ? capturedHeadPitch : 0f;
+        sample.HasMotion = true;
+        sample.MotionX = entity.Pos.Motion.X;
+        sample.MotionY = entity.Pos.Motion.Y;
+        sample.MotionZ = entity.Pos.Motion.Z;
+        sample.HasRenderState = true;
+        sample.OnGround = entity.OnGround;
+        sample.FeetInLiquid = entity.FeetInLiquid;
+        sample.Swimming = entity.Swimming;
+        sample.ClimbingOnFace = entity.ClimbingOnFace?.Code ?? string.Empty;
+        sample.LocalEyePosX = entity.LocalEyePos.X;
+        sample.LocalEyePosY = entity.LocalEyePos.Y;
+        sample.LocalEyePosZ = entity.LocalEyePos.Z;
+        sample.SelectionBoxY2 = entity.SelectionBox.Y2;
+        sample.CollisionBoxY2 = entity.CollisionBox.Y2;
+        sample.HasAgentState = agent is not null;
+        sample.BodyYawServer = agent?.BodyYawServer ?? 0f;
+        sample.HasPlayerState = player is not null;
+        sample.HasPlayerPostureState = player is not null;
+        sample.CanStandUp = player?.PrevFrameCanStandUp ?? true;
+        sample.Controls = agent?.Controls.ToInt() ?? 0;
+        sample.ServerControls = agent?.ServerControls.ToInt() ?? 0;
+        sample.HandUse = (int)(player?.Controls.HandUse ?? EnumHandInteract.None);
+        sample.ServerHandUse = (int)(player?.ServerControls.HandUse ?? EnumHandInteract.None);
+        sample.WalkYaw = player?.WalkYaw ?? 0f;
+        sample.WalkPitch = player?.WalkPitch ?? 0f;
+        sample.AnimationStates = animationStates;
+        foreach (var state in animationStates) sample.Animations.Add(state.Code);
+        CapturePlayerInventory(player, sample, recordingPose: scratch is not null);
         CaptureItemRenderState(entity, sample);
         return sample;
     }
@@ -7466,11 +7461,12 @@ internal sealed partial class DirectorReplayManager : IDisposable
     private static List<DirectorReplayAnimationSample> CaptureAnimationStatesFromManagers(
         IAnimationManager? primaryManager,
         IAnimationManager? thirdPersonManager,
-        bool normalizePlayerCodes)
+        bool normalizePlayerCodes,
+        ActorCaptureScratch? scratch = null)
     {
         List<DirectorReplayAnimationSample> primaryStates = CaptureAnimationStates(
             primaryManager,
-            normalizePlayerCodes);
+            normalizePlayerCodes, scratch?.Primary);
         if (thirdPersonManager is null || ReferenceEquals(primaryManager, thirdPersonManager))
         {
             return primaryStates;
@@ -7478,7 +7474,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
         List<DirectorReplayAnimationSample> thirdPersonStates = CaptureAnimationStates(
             thirdPersonManager,
-            normalizePlayerCodes);
+            normalizePlayerCodes, scratch?.ThirdPerson);
         return MergeAnimationCaptureStates(primaryStates, thirdPersonStates);
     }
 
@@ -7498,7 +7494,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
             // remove. The replay player can rebuild locomotion from controls;
             // an FP-only action is intentionally omitted from the observer
             // view instead of being applied to TpAnimManager.
-            return new List<DirectorReplayAnimationSample>();
+            return thirdPersonStates;
         }
 
         // The local player's active manager follows the live camera mode. In
@@ -7507,16 +7503,13 @@ internal sealed partial class DirectorReplayManager : IDisposable
         // and render metadata. Preserve active-manager timing only for an
         // identity that the TP manager also owns; an FP-only layer must never
         // be remapped onto the third-person replay actor.
-        Dictionary<string, DirectorReplayAnimationSample> primaryByIdentity = primaryStates
-            .ToDictionary(
-                AnimationCaptureIdentity,
-                state => state,
-                StringComparer.OrdinalIgnoreCase);
         foreach (DirectorReplayAnimationSample state in thirdPersonStates)
         {
-            string identity = AnimationCaptureIdentity(state);
-            if (primaryByIdentity.TryGetValue(identity, out DirectorReplayAnimationSample? primary))
+            string stateKey = AnimationStateKey(state);
+            foreach (DirectorReplayAnimationSample primary in primaryStates)
             {
+                if (!ActiveAnimationCaptureComparer.Equals(primary.Code, state.Code)
+                    || !ActiveAnimationCaptureComparer.Equals(AnimationStateKey(primary), stateKey)) continue;
                 state.Progress = primary.Progress;
                 state.AnimationSpeed = primary.AnimationSpeed;
                 state.EasingFactor = primary.EasingFactor;
@@ -7527,13 +7520,11 @@ internal sealed partial class DirectorReplayManager : IDisposable
                 state.NowPlaying = primary.NowPlaying;
                 state.ShouldRewind = primary.ShouldRewind;
                 state.ShouldPlayTillEnd = primary.ShouldPlayTillEnd;
+                break;
             }
         }
         return thirdPersonStates;
     }
-
-    private static string AnimationCaptureIdentity(DirectorReplayAnimationSample state)
-        => state.Code + "\n" + AnimationStateKey(state);
 
     private void CaptureItemRenderState(Entity entity, DirectorReplayActorSample sample)
     {
@@ -7585,71 +7576,120 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
     private static List<DirectorReplayAnimationSample> CaptureAnimationStates(
         IAnimationManager? manager,
-        bool normalizePlayerCodes)
+        bool normalizePlayerCodes,
+        AnimationCaptureBuffer? buffer = null)
     {
-        if (manager is null)
-        {
-            return new List<DirectorReplayAnimationSample>();
-        }
+        List<DirectorReplayAnimationSample> result = buffer?.States ?? new();
+        result.Clear();
+        if (manager is null) return result;
 
-        KeyValuePair<string, AnimationMetaData>[] activeAnimations;
+        KeyValuePair<string, AnimationMetaData>[] activeAnimations = Array.Empty<KeyValuePair<string, AnimationMetaData>>();
+        KeyValuePair<string, AnimationMetaData>[]? activeAnimationBuffer = null;
+        int activeAnimationCount = 0;
         try
         {
-            activeAnimations = manager.ActiveAnimationsByAnimCode?.ToArray()
-                ?? Array.Empty<KeyValuePair<string, AnimationMetaData>>();
-        }
-        catch (Exception)
-        {
-            // The active dictionary can be replaced while an entity renderer
-            // initializes. Keep the animator fallback below available so a
-            // transient dictionary read cannot create an empty replay frame.
-            activeAnimations = Array.Empty<KeyValuePair<string, AnimationMetaData>>();
-        }
-
-        int runningCapacity = manager.Animator?.Animations?.Length ?? 0;
-        List<DirectorReplayAnimationSample> result = new(activeAnimations.Length + runningCapacity);
-        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
-        foreach ((string sourceCode, AnimationMetaData metadata) in activeAnimations
-            .OrderBy(entry => entry.Key, StringComparer.OrdinalIgnoreCase))
-        {
-            RunningAnimation? running = TryGetRunningAnimation(manager, sourceCode);
-            AddCapturedAnimationState(
-                result,
-                seen,
-                sourceCode,
-                metadata,
-                running,
-                normalizePlayerCodes);
-        }
-
-        if (manager.Animator?.Animations is { } runningAnimations)
-        {
-            foreach (RunningAnimation running in runningAnimations)
+            try
             {
-                if (running.Animation is null
-                    || (!running.Running && !running.Active))
+                var active = manager.ActiveAnimationsByAnimCode;
+                if (active is not null)
                 {
-                    continue;
-                }
+                    activeAnimationBuffer = ArrayPool<KeyValuePair<string, AnimationMetaData>>.Shared
+                        .Rent(Math.Max(1, active.Count));
+                    foreach (var entry in active)
+                    {
+                        if (activeAnimationCount == activeAnimationBuffer.Length)
+                        {
+                            var expanded = ArrayPool<KeyValuePair<string, AnimationMetaData>>.Shared
+                                .Rent(checked(activeAnimationBuffer.Length * 2));
+                            Array.Copy(activeAnimationBuffer, expanded, activeAnimationCount);
+                            Array.Clear(activeAnimationBuffer, 0, activeAnimationCount);
+                            ArrayPool<KeyValuePair<string, AnimationMetaData>>.Shared.Return(activeAnimationBuffer);
+                            activeAnimationBuffer = expanded;
+                        }
+                        activeAnimationBuffer[activeAnimationCount++] = entry;
+                    }
 
-                string stateCode = !string.IsNullOrWhiteSpace(running.meta?.Animation)
-                    ? running.meta.Animation
-                    : running.Animation.Code;
+                    SortActiveAnimationSnapshot(activeAnimationBuffer, activeAnimationCount);
+                    activeAnimations = activeAnimationBuffer;
+                }
+            }
+            catch (Exception)
+            {
+                // The active dictionary can be replaced while an entity renderer
+                // initializes. Keep the animator fallback below available, as
+                // with the former ToArray snapshot path.
+                activeAnimationCount = 0;
+            }
+
+            for (int i = 0; i < activeAnimationCount; i++)
+            {
+                var entry = activeAnimations[i];
+                RunningAnimation? running = TryGetRunningAnimation(manager, entry.Key);
                 AddCapturedAnimationState(
                     result,
-                    seen,
-                    stateCode,
-                    running.meta,
+                    buffer,
+                    entry.Key,
+                    entry.Value,
                     running,
                     normalizePlayerCodes);
             }
+
+            if (manager.Animator?.Animations is { } runningAnimations)
+            {
+                foreach (RunningAnimation running in runningAnimations)
+                {
+                    if (running.Animation is null
+                        || (!running.Running && !running.Active))
+                    {
+                        continue;
+                    }
+
+                    string stateCode = !string.IsNullOrWhiteSpace(running.meta?.Animation)
+                        ? running.meta.Animation
+                        : running.Animation.Code;
+                    AddCapturedAnimationState(
+                        result,
+                        buffer,
+                        stateCode,
+                        running.meta,
+                        running,
+                        normalizePlayerCodes);
+                }
+            }
+            return result;
         }
-        return result;
+        finally
+        {
+            if (activeAnimationBuffer is not null)
+            {
+                Array.Clear(activeAnimationBuffer, 0, activeAnimationBuffer.Length);
+                ArrayPool<KeyValuePair<string, AnimationMetaData>>.Shared.Return(activeAnimationBuffer);
+            }
+        }
+    }
+
+    // LINQ OrderBy is stable. Keep that property for keys which compare equal
+    // ignoring case while sorting the pooled snapshot in place.
+    private static void SortActiveAnimationSnapshot(
+        KeyValuePair<string, AnimationMetaData>[] entries,
+        int count)
+    {
+        for (int i = 1; i < count; i++)
+        {
+            KeyValuePair<string, AnimationMetaData> value = entries[i];
+            int j = i;
+            while (j > 0 && ActiveAnimationCaptureComparer.Compare(entries[j - 1].Key, value.Key) > 0)
+            {
+                entries[j] = entries[j - 1];
+                j--;
+            }
+            entries[j] = value;
+        }
     }
 
     private static void AddCapturedAnimationState(
         List<DirectorReplayAnimationSample> result,
-        HashSet<string> seen,
+        AnimationCaptureBuffer? buffer,
         string sourceCode,
         AnimationMetaData? metadata,
         RunningAnimation? running,
@@ -7669,53 +7709,49 @@ internal sealed partial class DirectorReplayManager : IDisposable
             code = DirectorReplayMath.NormalizePlayerAnimationCode(code);
             stateCode = DirectorReplayMath.NormalizePlayerAnimationCode(stateCode);
         }
-        string stateIdentity = code + "\n" + stateCode;
-        if (code.Length == 0 || !seen.Add(stateIdentity))
+        if (code.Length == 0) return;
+        foreach (var existing in result)
         {
-            return;
+            if (ActiveAnimationCaptureComparer.Equals(existing.Code, code)
+                && ActiveAnimationCaptureComparer.Equals(existing.StateCode, stateCode)) return;
         }
 
         float progress = running?.AnimProgress ?? 0f;
-        result.Add(new DirectorReplayAnimationSample
-        {
-            Code = code,
-            StateCode = stateCode,
-            Progress = float.IsFinite(progress) ? Math.Clamp(progress, 0f, 1f) : 0f,
-            AnimationSpeed = metadata is not null && float.IsFinite(metadata.AnimationSpeed)
+        DirectorReplayAnimationSample captured = buffer?.Next() ?? new DirectorReplayAnimationSample();
+        captured.Code = code;
+        captured.StateCode = stateCode;
+        captured.Progress = float.IsFinite(progress) ? Math.Clamp(progress, 0f, 1f) : 0f;
+        captured.AnimationSpeed = metadata is not null && float.IsFinite(metadata.AnimationSpeed)
                 ? metadata.AnimationSpeed
-                : 1f,
-            EasingFactor = running is not null && float.IsFinite(running.EasingFactor)
+                : 1f;
+        captured.EasingFactor = running is not null && float.IsFinite(running.EasingFactor)
                 ? Math.Clamp(running.EasingFactor, 0f, 1f)
-                : 1f,
-            BlendedWeight = running is not null && float.IsFinite(running.BlendedWeight)
+                : 1f;
+        captured.BlendedWeight = running is not null && float.IsFinite(running.BlendedWeight)
                 ? Math.Max(0f, running.BlendedWeight)
-                : 1f,
-            Iterations = Math.Clamp(running?.Iterations ?? 0, -1_000_000, 1_000_000),
-            IsActive = running?.Active ?? true,
-            IsRunning = running?.Running ?? true,
-            NowPlaying = running?.NowPlaying ?? false,
-            ShouldRewind = running?.ShouldRewind ?? false,
-            ShouldPlayTillEnd = running?.ShouldPlayTillEnd ?? false,
-            Weight = metadata is not null && float.IsFinite(metadata.Weight)
+                : 1f;
+        captured.RecordedFrame = null;
+        captured.Iterations = Math.Clamp(running?.Iterations ?? 0, -1_000_000, 1_000_000);
+        captured.IsActive = running?.Active ?? true;
+        captured.IsRunning = running?.Running ?? true;
+        captured.NowPlaying = running?.NowPlaying ?? false;
+        captured.ShouldRewind = running?.ShouldRewind ?? false;
+        captured.ShouldPlayTillEnd = running?.ShouldPlayTillEnd ?? false;
+        captured.Weight = metadata is not null && float.IsFinite(metadata.Weight)
                 ? Math.Max(0f, metadata.Weight)
-                : 1f,
-            EaseInSpeed = metadata is not null && float.IsFinite(metadata.EaseInSpeed)
+                : 1f;
+        captured.EaseInSpeed = metadata is not null && float.IsFinite(metadata.EaseInSpeed)
                 ? Math.Max(0f, metadata.EaseInSpeed)
-                : 10f,
-            EaseOutSpeed = metadata is not null && float.IsFinite(metadata.EaseOutSpeed)
+                : 10f;
+        captured.EaseOutSpeed = metadata is not null && float.IsFinite(metadata.EaseOutSpeed)
                 ? Math.Max(0f, metadata.EaseOutSpeed)
-                : 10f,
-            BlendMode = metadata is null ? 0 : (int)metadata.BlendMode,
-            ElementWeights = metadata?.ElementWeight is null
-                ? new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase)
-                : new Dictionary<string, float>(metadata.ElementWeight, StringComparer.OrdinalIgnoreCase),
-            ElementBlendModes = metadata?.ElementBlendMode is null
-                ? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
-                : metadata.ElementBlendMode.ToDictionary(
-                    item => item.Key,
-                    item => (int)item.Value,
-                    StringComparer.OrdinalIgnoreCase)
-        });
+                : 10f;
+        captured.BlendMode = metadata is null ? 0 : (int)metadata.BlendMode;
+        if (metadata?.ElementWeight is { } weights)
+            foreach (var pair in weights) captured.ElementWeights[pair.Key] = pair.Value;
+        if (metadata?.ElementBlendMode is { } modes)
+            foreach (var pair in modes) captured.ElementBlendModes[pair.Key] = (int)pair.Value;
+        if (buffer is null) result.Add(captured);
     }
 
     private static RunningAnimation? TryGetRunningAnimation(IAnimationManager manager, string animationCode)
@@ -11526,11 +11562,11 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
     private void ClearRecordingState()
     {
+        captureScratch = null;
         ClearInventoryCaptures();
         ReplayRecordingSession? abandonedCapture = recordingSession;
         recordingSession = null;
         abandonedCapture?.Dispose();
-        recordingLatestSamples.Clear();
         recording = null;
         recordingActors = null;
         recordingEntityActors.Clear();

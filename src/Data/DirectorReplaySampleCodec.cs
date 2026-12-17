@@ -28,6 +28,60 @@ internal static class DirectorReplaySampleCodec
     private static readonly long[] DefaultSizes = Fields.Select(field =>
         (long)System.Text.Encoding.UTF8.GetByteCount(field.Name) + 3
         + JsonSerializer.SerializeToUtf8Bytes(field.Get!(Defaults), field.PropertyType, Options).Length).ToArray();
+    private static readonly DeltaLayout CompactLayout = new(CompactFields);
+    private static readonly DeltaLayout DetailLayout = new(DetailFields);
+    private static readonly DeltaLayout WithoutItemsLayout = new(PositionOnlyDetailFields);
+
+    // Resolve the ordered JSON fields once. The numeric getters used by
+    // JsonPropertyInfo.Get box even unchanged values on every sample.
+    private delegate bool WriteChange(Utf8JsonWriter writer, DirectorReplayActorSample before, DirectorReplayActorSample after);
+
+    private sealed class DeltaLayout(JsonPropertyInfo[] fields)
+    {
+        internal readonly WriteChange[] Writers = fields.Select(BindWriter).ToArray();
+        internal readonly long[] Sizes = fields.Select(field => DefaultSizes[Array.IndexOf(Fields, field)]).ToArray();
+    }
+
+    private static WriteChange BindWriter(JsonPropertyInfo field)
+    {
+        JsonEncodedText name = JsonEncodedText.Encode(field.Name);
+        if (field.AttributeProvider is System.Reflection.PropertyInfo { GetMethod: { } getter })
+        {
+            WriteChange Scalar<T>(Func<T, T, bool> equal, Action<Utf8JsonWriter, JsonEncodedText, T> write)
+            {
+                var read = getter.CreateDelegate<Func<DirectorReplayActorSample, T>>();
+                return (writer, before, after) =>
+                {
+                    T value = read(after);
+                    if (equal(read(before), value)) return false;
+                    write(writer, name, value);
+                    return true;
+                };
+            }
+
+            if (field.PropertyType == typeof(double))
+                return Scalar<double>(static (a, b) => BitConverter.DoubleToInt64Bits(a) == BitConverter.DoubleToInt64Bits(b),
+                    static (w, key, value) => w.WriteNumber(key, value));
+            if (field.PropertyType == typeof(float))
+                return Scalar<float>(FloatEqual, static (w, key, value) => w.WriteNumber(key, value));
+            if (field.PropertyType == typeof(long))
+                return Scalar<long>(static (a, b) => a == b, static (w, key, value) => w.WriteNumber(key, value));
+            if (field.PropertyType == typeof(int))
+                return Scalar<int>(static (a, b) => a == b, static (w, key, value) => w.WriteNumber(key, value));
+            if (field.PropertyType == typeof(bool))
+                return Scalar<bool>(static (a, b) => a == b, static (w, key, value) => w.WriteBoolean(key, value));
+        }
+        // Keep the existing list/byte equality and serializer for reference
+        // types, and a compatible fallback for any future field.
+        return (writer, before, after) =>
+        {
+            object? value = field.Get!(after);
+            if (Equal(field.Get!(before), value)) return false;
+            writer.WritePropertyName(name);
+            JsonSerializer.Serialize(writer, value, field.PropertyType, Options);
+            return true;
+        };
+    }
 
     internal static long Write(Stream output, DirectorReplayActorSample[] samples)
     {
@@ -97,29 +151,19 @@ internal static class DirectorReplaySampleCodec
         writer.WritePropertyName("s");
         writer.WriteStartArray();
 
-        var fields = omitItems ? PositionOnlyDetailFields : omitPosition ? DetailFields : CompactFields;
-        var previous = new object?[fields.Length];
-        for (int j = 0; j < fields.Length; j++) previous[j] = fields[j].Get!(Defaults);
-        var sizes = fields.Select(field =>
-            (long)System.Text.Encoding.UTF8.GetByteCount(field.Name) + 3
-            + JsonSerializer.SerializeToUtf8Bytes(field.Get!(Defaults), field.PropertyType, Options).Length).ToArray();
+        var layout = omitItems ? WithoutItemsLayout : omitPosition ? DetailLayout : CompactLayout;
+        var sizes = (long[])layout.Sizes.Clone();
         int previousAnimationKind = 0; // Empty lists are the default sample value.
         long expanded = 0;
         for (int i = 0; i < samples.Length; i++)
         {
             writer.WriteStartObject();
-            for (int j = 0; j < fields.Length; j++)
+            var previous = i == 0 ? Defaults : samples[i - 1];
+            for (int j = 0; j < layout.Writers.Length; j++)
             {
-                var field = fields[j];
-                object? value = field.Get!(samples[i]);
-                if (!Equal(previous[j], value))
-                {
-                    long start = writer.BytesCommitted + writer.BytesPending;
-                    writer.WritePropertyName(field.Name);
-                    JsonSerializer.Serialize(writer, value, field.PropertyType, Options);
+                long start = writer.BytesCommitted + writer.BytesPending;
+                if (layout.Writers[j](writer, previous, samples[i]))
                     sizes[j] = writer.BytesCommitted + writer.BytesPending - start;
-                    previous[j] = value;
-                }
                 expanded += sizes[j];
             }
 

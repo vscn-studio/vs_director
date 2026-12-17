@@ -70,6 +70,41 @@ internal static class ReplayCaptureRecoveryChecks
         Check.Equal((byte)1, document.Actors[0].Samples[1].RightHandItem[0]);
     }
 
+    internal static void LiveRecovery()
+    {
+        var actor = new DirectorReplayActorTrack { PlayerUid = "remote" };
+        using var session = new ReplayRecordingSession(new DirectorReplayDocument { Actors = [actor] });
+        session.Register(actor);
+        Check.True(session.ReadBeforeGap(actor, 2, .1) is null);
+        var pose = Track().Samples[0];
+        for (int i = 0; i <= ReplayCapturePage.Capacity; i++)
+        {
+            pose.TimeSeconds = i / (double)ReplayCapturePage.Capacity;
+            session.Capture(actor, pose);
+        }
+        pose.TimeSeconds = .51;
+        session.Capture(actor, pose);
+        Check.True(session.ReadBeforeGap(actor, 1.05, .1) is null);
+        pose.EquipmentItems[0] = [7];
+        pose.TimeSeconds = 2;
+        var previous = session.ReadBeforeGap(actor, pose.TimeSeconds, .1)!;
+        Check.NearlyEqual(1, previous.TimeSeconds);
+        Check.Equal((byte)3, previous.EquipmentItems[0][0]);
+        var buffer = new DirectorReplayServerMotionBuffer();
+        for (int i = 1; i <= 15; i++) buffer.Add(Point(i, 2, i));
+        Check.Equal(14, buffer.Recover(actor, pose, 64, previousSample: previous,
+            captureRecovered: recovered => session.Capture(actor, recovered)));
+        session.Capture(actor, pose);
+        pose.EquipmentItems.Clear();
+        session.Freeze();
+        Check.Equal(ReplayCapturePage.Capacity + 17, actor.Samples.Count);
+        Check.Equal((byte)3, actor.Samples[^15].EquipmentItems[0][0]);
+        Check.Equal((byte)7, actor.Samples[^1].EquipmentItems[0][0]);
+        Check.NearlyEqual(14, actor.Samples[^2].X);
+        for (int i = 1; i < actor.Samples.Count; i++)
+            Check.True(actor.Samples[i].TimeSeconds > actor.Samples[i - 1].TimeSeconds);
+    }
+
     internal static void Bounds()
     {
         var buffer = new DirectorReplayServerMotionBuffer();

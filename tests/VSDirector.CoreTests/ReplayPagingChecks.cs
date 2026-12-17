@@ -5,6 +5,7 @@ internal static class ReplayPagingChecks
     internal static void Run()
     {
         CheckDefaultPoseEncoding();
+        CheckCompactScalarEncoding();
         CheckCollectionPoseEncoding();
         CheckCompactAnimationEncoding();
         string folder = Path.Combine(Path.GetTempPath(), "director-paging-" + Guid.NewGuid().ToString("N"));
@@ -13,6 +14,8 @@ internal static class ReplayPagingChecks
         {
             CheckPrimary(folder);
             CheckV3Export(folder);
+            CheckReusableDetailScratch();
+            CheckSinglePassEventPages(folder);
             CheckPrimaryV3(folder);
             CheckLegacyPrimaryV1(folder);
             CheckNativeStatePages(folder);
@@ -462,6 +465,160 @@ internal static class ReplayPagingChecks
         try { DirectorReplayIO.ExportV3Async(source, source).GetAwaiter().GetResult(); throw new Exception("Export overwrote its source."); }
         catch (ArgumentException) { }
         Console.WriteLine("PASS read-only V1/V2 replay source and explicit non-destructive V3 export");
+    }
+
+    private static void CheckCompactScalarEncoding()
+    {
+        var pose = new DirectorReplayActorSample
+        {
+            X = -0d, Y = Math.BitIncrement(512000d), Z = double.Epsilon,
+            HeadYaw = -0f, HeadPitch = MathF.BitDecrement(1f), Dimension = -1,
+            HasMotion = true, MotionY = Math.PI, HasItemRenderState = true,
+            ItemRenderElapsedMilliseconds = long.MaxValue, Controls = int.MinValue, CanStandUp = false,
+            ClimbingOnFace = "南", RightHandItem = [1, 2], EquipmentItems = [[3], []], Animations = ["idle"]
+        };
+        DirectorReplayActorSample[] poses = [pose, pose.DeepClone(), new(), pose];
+        using var reference = new MemoryStream();
+        using var compact = new MemoryStream();
+        DirectorReplaySampleCodec.Write(reference, poses);
+        DirectorReplaySampleCodec.WriteCompact(compact, poses);
+        using var rows = System.Text.Json.JsonDocument.Parse(compact.ToArray());
+        Require(rows.RootElement.GetProperty("s").GetRawText() == System.Text.Encoding.UTF8.GetString(reference.ToArray()),
+            "Compact scalar writes changed field order, precision, default resets or signed zero.");
+
+        DirectorReplayActorSample[] stable = Enumerable.Repeat(new DirectorReplayActorSample(), 64).ToArray();
+        long Measure()
+        {
+            compact.SetLength(0);
+            long start = GC.GetAllocatedBytesForCurrentThread();
+            DirectorReplaySampleCodec.WriteCompact(compact, stable, omitPosition: true, omitItems: true);
+            return GC.GetAllocatedBytesForCurrentThread() - start;
+        }
+        Measure();
+        long bytes = Math.Min(Measure(), Measure());
+        Require(bytes < 16 * 1024, $"Stable compact pose fields allocated {bytes} bytes for 64 rows.");
+    }
+
+    private static void CheckSinglePassEventPages(string folder)
+    {
+        string path = Path.Combine(folder, "single-pass.vsdreplay");
+        var actor = new DirectorReplayActorTrack
+        {
+            ActorKey = "moving",
+            Lifetimes = [new() { StartSeconds = 0, EndSeconds = 12.7, EndedByDespawn = true },
+                new() { StartSeconds = 12.8, EndSeconds = 14 }]
+        };
+        // Boundary at row 64 changes animation and clears a hand. A time gap
+        // at row 80 must not retrigger the animation or stable equipment.
+        for (int i = 0; i < 140; i++)
+            actor.Samples.Add(new()
+            {
+                TimeSeconds = i / 20d + (i < 80 ? 0 : 6.4),
+                X = i, RightHandItem = i < 64 ? [1] : [],
+                EquipmentItems = [[2]], Animations = [i < 64 ? "walk" : "run"]
+            });
+        actor.States.Add(new() { TimeSeconds = 0, Data = [1] });
+        actor.States.Add(new() { TimeSeconds = 1, Data = new byte[ReplayCheckpointPage.PayloadLimit + 1] });
+        actor.States.Add(new() { TimeSeconds = 2, Data = [3] });
+        var other = new DirectorReplayActorTrack
+        {
+            ActorKey = "other",
+            Samples = [new() { TimeSeconds = 0, EquipmentItems = [[2]], Animations = ["run"] }]
+        };
+        var doc = new DirectorReplayDocument
+        {
+            UseV3Pages = true, DurationSeconds = 14,
+            Actors = [actor, new() { ActorKey = "empty" }, other]
+        };
+        var expected = ReplayRecordingSession.CreateActorEvents(doc, default);
+        var samples = actor.Samples;
+        var states = actor.States;
+        int sampleReads = 0, stateReads = 0;
+        actor.Samples = new(samples.Count, i =>
+        {
+            Require(i == sampleReads++, "The writer fetched a lazy pose twice or out of order.");
+            return samples[i];
+        });
+        actor.States = new(states.Count, i =>
+        {
+            Require(i == stateReads++, "The writer fetched a lazy checkpoint twice or out of order.");
+            return states[i];
+        });
+
+        DirectorReplayPages.Write(path, doc);
+        var loaded = DirectorReplayPages.TryOpen(path)!;
+        Require(sampleReads == samples.Count && stateReads == states.Count && doc.ActorEvents.Count == 0,
+            "Writing a replay mutated its event stream or missed source rows.");
+        Require(loaded.ActorEvents.SequenceEqual(expected) && loaded.Actors[1].Samples.Count == 0
+            && loaded.Actors[0].States[1].Data.Length == ReplayCheckpointPage.PayloadLimit + 1
+            && loaded.Actors[0].States[2].Data.Single() == 3, "Single-pass export lost events, tracks or native checkpoints.");
+        var events = loaded.ActorEvents.Where(e => e.TrackId == 0).ToArray();
+        Require(events.Where(e => e.TimeSeconds == samples[64].TimeSeconds).Select(e => e.Kind)
+                .SequenceEqual(new[] { ReplayActorEventKind.AnimationStop, ReplayActorEventKind.AnimationStart, ReplayActorEventKind.RightHand })
+            && events.All(e => e.TimeSeconds != samples[80].TimeSeconds)
+            && events.Count(e => e.Kind == ReplayActorEventKind.Equipment) == 2
+            && loaded.ActorEvents.Count(e => e.TrackId == 2) == 3, "Actor page or lifetime boundaries changed event semantics.");
+
+        using var cancellation = new CancellationTokenSource();
+        actor.Samples = new(samples.Count, i =>
+        {
+            if (i == 64) cancellation.Cancel();
+            return samples[i];
+        });
+        try
+        {
+            DirectorReplayPages.Write(path, doc, token: cancellation.Token);
+            throw new Exception("Mid-track cancellation published a partially written replay.");
+        }
+        catch (OperationCanceledException) { }
+        Require(Directory.GetFiles(folder, "single-pass.vsdreplay.*.tmp").Length == 0
+            && DirectorReplayPages.TryOpen(path)!.ActorEvents.SequenceEqual(expected),
+            "Cancelled event indexing left a temporary file or replaced the source.");
+    }
+
+    private static void CheckReusableDetailScratch()
+    {
+        var poses = new DirectorReplayActorSample[16];
+        for (int i = 0; i < poses.Length; i++)
+            poses[i] = new DirectorReplayActorSample
+            {
+                TimeSeconds = i / 30d,
+                X = i * .125d,
+                Yaw = i / 90f,
+                RightHandItem = [1, 2, (byte)i],
+                EquipmentItems = [[3, 4], []],
+                AnimationStates = [new() { Code = "walk", StateCode = "move", Progress = i / 16f,
+                    ElementWeights = new() { ["head"] = .5f } }]
+            };
+        using var expected = new MemoryStream();
+        ReplayDetailPage.Write(expected, poses);
+        byte[] expectedBytes = expected.ToArray();
+        using var actual = new MemoryStream();
+        using var compact = new MemoryStream();
+        using var items = new MemoryStream();
+        compact.Write([0xee, 0xee, 0xee, 0xee]);
+        items.Write([0xff, 0xff]);
+        long expanded = ReplayDetailPage.Write(actual, poses, compact, items);
+        int compactCapacity = compact.Capacity;
+        int itemCapacity = items.Capacity;
+        for (int i = 0; i < 8; i++)
+        {
+            actual.Position = 0;
+            actual.SetLength(0);
+            long repeatedExpanded = ReplayDetailPage.Write(actual, poses, compact, items);
+            if (repeatedExpanded != expanded || !actual.ToArray().AsSpan().SequenceEqual(expectedBytes))
+                throw new InvalidDataException("Reused detail scratch changed its encoded page.");
+            if (compact.Capacity != compactCapacity || items.Capacity != itemCapacity)
+                throw new InvalidDataException("Detail scratch buffers grew after warmup.");
+        }
+
+        actual.Position = 0;
+        actual.SetLength(0);
+        ReplayDetailPage.Write(actual, [poses[0]], compact, items);
+        using var shortExpected = new MemoryStream();
+        ReplayDetailPage.Write(shortExpected, [poses[0]]);
+        if (!actual.ToArray().AsSpan().SequenceEqual(shortExpected.ToArray()))
+            throw new InvalidDataException("A short detail page retained bytes from its previous page.");
     }
     private static void Require(bool value, string message) { if (!value) throw new Exception(message); }
 }

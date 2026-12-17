@@ -35,6 +35,7 @@ public sealed partial class DirectorReplayPages
     private static readonly JsonSerializerOptions Options = new() { PropertyNameCaseInsensitive = true };
     internal int ContainerVersion => header.ContainerVersion;
     private const int MaxPageBytes = 256 * 1024 * 1024;
+    private const int RetainedPageBufferLimit = 2 * 1024 * 1024;
     private const int MaxPreambleBytes = 64 * 1024;
 
     [Flags]
@@ -383,7 +384,9 @@ public sealed partial class DirectorReplayPages
         }
         if (entry.Offset < 12 || entry.Bytes < 0 || entry.Offset > file.Length - entry.Bytes) throw new InvalidDataException("Invalid replay page offset.");
         file.Position = entry.Offset;
-        byte[] compressed = ArrayPool<byte>.Shared.Rent(entry.Bytes);
+        byte[] compressed = entry.Bytes <= RetainedPageBufferLimit
+            ? ArrayPool<byte>.Shared.Rent(entry.Bytes) : GC.AllocateUninitializedArray<byte>(entry.Bytes);
+        byte[]? rentedRaw = null;
         T[] values;
         try
         {
@@ -397,15 +400,19 @@ public sealed partial class DirectorReplayPages
                     throw new NotSupportedException("Unsupported replay page codec: " + entry.Codec);
                 if (entry.UncompressedBytes is < 0 or > MaxPageBytes)
                     throw new InvalidDataException("Invalid replay page uncompressed length.");
-                using var raw = new MemoryStream(checked((int)entry.UncompressedBytes));
-                raw.SetLength(entry.UncompressedBytes);
-                try { stream.ReadExactly(raw.GetBuffer().AsSpan(0, checked((int)raw.Length))); }
+                int length = (int)entry.UncompressedBytes;
+                byte[] payload = length <= RetainedPageBufferLimit
+                    ? rentedRaw = ArrayPool<byte>.Shared.Rent(length)
+                    : GC.AllocateUninitializedArray<byte>(length);
+                try { stream.ReadExactly(payload.AsSpan(0, length)); }
                 catch (EndOfStreamException e) { throw new InvalidDataException("Truncated replay page.", e); }
                 catch (InvalidOperationException e) { throw new InvalidDataException("Corrupt replay page compression.", e); }
                 if (stream.ReadByte() != -1 || !entry.HasChecksum
-                    || Crc32(raw.GetBuffer().AsSpan(0, checked((int)raw.Length))) != entry.Checksum)
+                    || Crc32(payload.AsSpan(0, length)) != entry.Checksum)
                     throw new InvalidDataException("Replay page length or checksum differs.");
-                raw.Position = 0;
+                // Decoders own their results. Never expose unused pool capacity
+                // or retain the compressed/decompressed input in the page cache.
+                using var raw = new MemoryStream(payload, 0, length, writable: false);
                 if (typeof(T) == typeof(DirectorReplayActorPosition))
                     values = (T[])(object)ReplayPositionColumns.Read(raw, entry.Times!.Length);
                 else if (typeof(T) == typeof(DirectorReplayActorState) && entry.StreamType == "actor-checkpoints")
@@ -445,7 +452,11 @@ public sealed partial class DirectorReplayPages
                     : DirectorReplaySampleCodec.Read(stream, entry.Times!))
                 : JsonSerializer.Deserialize<T[]>(stream, Options) ?? throw new InvalidDataException("Empty replay page.");
         }
-        finally { ArrayPool<byte>.Shared.Return(compressed); }
+        finally
+        {
+            if (rentedRaw is not null) ArrayPool<byte>.Shared.Return(rentedRaw);
+            if (entry.Bytes <= RetainedPageBufferLimit) ArrayPool<byte>.Shared.Return(compressed);
+        }
         lock (gate)
         {
             PagesRead++;
@@ -508,6 +519,9 @@ public sealed partial class DirectorReplayPages
             using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
             {
                 using var binary = new BinaryWriter(file, System.Text.Encoding.UTF8, true);
+                using var pageBuffer = new MemoryStream();
+                using var compactBuffer = new MemoryStream();
+                using var itemBuffer = new MemoryStream();
                 binary.Write(primary ? PrimaryMagic : Magic); binary.Write(0L);
                 if (primary) { binary.Write(primaryVersion); binary.Write(Guid.NewGuid().ToByteArray()); }
                 if (v3)
@@ -520,6 +534,7 @@ public sealed partial class DirectorReplayPages
                     binary.Write(metadata);
                 }
                 int equipmentSlots = 0, backpackSlots = 0;
+                var actorEvents = v3 ? new ReplayRecordingSession.ActorEventBuilder(token) : null;
                 void WriteV3Page(string key, string streamType, int trackId, double[]? times, long decodedBytes, MemoryStream raw)
                 {
                     token.ThrowIfCancellationRequested();
@@ -545,6 +560,7 @@ public sealed partial class DirectorReplayPages
                         Checksum = checksum,
                         HasChecksum = true
                     };
+                    ResetPageBuffer(raw);
                 }
                 void WriteList<T>(string key, IReadOnlyList<T> items)
                 {
@@ -564,59 +580,76 @@ public sealed partial class DirectorReplayPages
                         h.PageSizes[positionKey] = size;
                         h.SegmentStarts[positionKey] = new();
                     }
+                    // A timed or size-limited segment can end one row before
+                    // the item just read. Carry it into the next page instead
+                    // of fetching the same payload again from a lazy source.
+                    T pending = default!;
+                    bool hasPending = false;
                     for (int i = 0, segment = 0; i < items.Count; segment++)
                     {
                         token.ThrowIfCancellationRequested();
                         int length = Math.Min(size, items.Count - i);
-                        if (delta)
-                        {
-                            h.SegmentStarts[key].Add(i);
-                            double end = Timestamp(items[i])!.Value + 4d;
-                            int j = 1;
-                            while (j < length && Timestamp(items[i + j])!.Value < end) j++;
-                            length = j;
-                        }
-                        else if (stateSegments)
-                        {
-                            h.SegmentStarts[key].Add(i);
-                            long bytes = 0;
-                            int j = 0;
-                            while (j < length)
-                            {
-                                var state = (DirectorReplayActorState)(object)items[i + j]!;
-                                int nextBytes = state.Data?.Length ?? 0;
-                                if (j > 0 && bytes + nextBytes > StatePagePayloadLimit) break;
-                                bytes += nextBytes;
-                                j++;
-                            }
-                            length = j;
-                        }
                         var page = new T[length];
-                        for (int j = 0; j < page.Length; j++) page[j] = items[i + j];
+                        if (delta || stateSegments)
+                        {
+                            h.SegmentStarts[key].Add(i);
+                            double end = 0d;
+                            long bytes = 0;
+                            for (int j = 0; j < length; j++)
+                            {
+                                T item = hasPending ? pending : items[i + j];
+                                hasPending = false;
+                                bool full;
+                                if (delta)
+                                {
+                                    double time = ((DirectorReplayActorSample)(object)item!).TimeSeconds;
+                                    if (j == 0) end = time + 4d;
+                                    full = j > 0 && time >= end;
+                                }
+                                else
+                                {
+                                    bytes += ((DirectorReplayActorState)(object)item!).Data?.Length ?? 0;
+                                    full = j > 0 && bytes > StatePagePayloadLimit;
+                                }
+                                if (full)
+                                {
+                                    pending = item;
+                                    hasPending = true;
+                                    length = j;
+                                    Array.Resize(ref page, length);
+                                    break;
+                                }
+                                page[j] = item;
+                            }
+                        }
+                        else for (int j = 0; j < page.Length; j++) page[j] = items[i + j];
                         if (page is DirectorReplayActorSample[] poses)
                             foreach (var pose in poses)
                             {
+                                actorEvents?.Observe(pose);
                                 equipmentSlots = Math.Max(equipmentSlots, pose.EquipmentItems.Count);
                                 backpackSlots = Math.Max(backpackSlots, pose.BackpackItems.Count);
                             }
                         if (splitPositions && page is DirectorReplayActorSample[] splitPoses)
                         {
                             double[] times = splitPoses.Select(static pose => pose.TimeSeconds).ToArray();
-                            using var details = new MemoryStream();
-                            long detailBytes = ReplayDetailPage.Write(details, splitPoses);
-                            WriteV3Page(key + "/" + segment, "actor-details", ActorIndex(key), times, detailBytes, details);
-                            using var positions = new MemoryStream();
-                            ReplayPositionColumns.Write(positions, splitPoses);
+                            long detailBytes = ReplayDetailPage.Write(pageBuffer, splitPoses, compactBuffer, itemBuffer);
+                            WriteV3Page(key + "/" + segment, "actor-details", ActorIndex(key), times, detailBytes, pageBuffer);
+                            // ReplayDetailPage resets scratch on entry. Only
+                            // release outliers between pages.
+                            if (compactBuffer.Capacity > RetainedPageBufferLimit) ResetPageBuffer(compactBuffer);
+                            if (itemBuffer.Capacity > RetainedPageBufferLimit) ResetPageBuffer(itemBuffer);
+                            ReplayPositionColumns.Write(pageBuffer, splitPoses);
                             string positionKey = key.Replace("/samples", "/positions", StringComparison.Ordinal);
                             h.SegmentStarts[positionKey].Add(i);
                             WriteV3Page(positionKey + "/" + segment, "actor-position", ActorIndex(key),
-                                times, checked((long)splitPoses.Length * 32), positions);
+                                times, checked((long)splitPoses.Length * 32), pageBuffer);
                             i += length;
                             continue;
                         }
                         if (v3)
                         {
-                            using var raw = new MemoryStream();
+                            MemoryStream raw = pageBuffer;
                             long expanded;
                             if (page is DirectorReplayActorState[] states)
                                 expanded = ReplayCheckpointPage.Write(raw, states);
@@ -659,16 +692,13 @@ public sealed partial class DirectorReplayPages
                 }
                 WriteList("blocks", document.BlockEvents); WriteList("particles", document.ParticleEvents);
                 WriteList("sounds", document.SoundEvents); WriteList("voice", document.VoiceFrames); WriteList("clock", document.ClockSamples);
-                if (v3)
-                {
-                    WriteList("actor-events", ReplayRecordingSession.CreateActorEvents(document, token));
-                    WriteList("weather-events", document.WeatherEvents);
-                }
+                if (v3) WriteList("weather-events", document.WeatherEvents);
                 h.Blocks = document.BlockEvents.Select((b, i) => (b, i)).GroupBy(x => (x.b.X, x.b.Y, x.b.Z, x.b.Dimension))
                     .Select(g => new BlockIndex { X = g.Key.X, Y = g.Key.Y, Z = g.Key.Z, Dimension = g.Key.Dimension, Indices = g.Select(x => x.i).ToArray() }).ToList();
                 for (int i = 0; i < document.Actors.Count; i++)
                 {
                     var actor = document.Actors[i];
+                    actorEvents?.BeginTrack(i, actor);
                     if (v3) h.ActorIndex.Add(actor.ActorKey, i);
                     equipmentSlots = backpackSlots = 0;
                     WriteList<byte[]>($"actor/{i}/initial", new[] { actor.InitialState });
@@ -681,6 +711,7 @@ public sealed partial class DirectorReplayPages
                 }
                 if (v3)
                 {
+                    WriteList("actor-events", actorEvents!.Finish());
                     for (int i = 0; i < document.WorldSnapshot.BlockEntities.Count; i++)
                     {
                         var entity = document.WorldSnapshot.BlockEntities[i];
@@ -693,7 +724,7 @@ public sealed partial class DirectorReplayPages
                     int page = 0;
                     foreach (ReplayWorldGroup group in ReplayWorldPages.Group(document.WorldSnapshot))
                     {
-                        using var raw = new MemoryStream();
+                        MemoryStream raw = pageBuffer;
                         ReplayWorldPages.Write(raw, document.WorldSnapshot, group.Indices);
                         WriteV3Page($"worldbe/{page}", "world-block-entities", -1, null,
                             raw.Length + (long)group.Indices.Length * IntPtr.Size, raw);
@@ -737,6 +768,12 @@ public sealed partial class DirectorReplayPages
         if (!double.IsFinite(seconds) || seconds < 0d)
             throw new InvalidDataException("Invalid replay page timestamp.");
         return checked((long)Math.Round(seconds * TimeSpan.TicksPerSecond));
+    }
+
+    private static void ResetPageBuffer(MemoryStream buffer)
+    {
+        buffer.SetLength(0);
+        if (buffer.Capacity > RetainedPageBufferLimit) buffer.Capacity = 0;
     }
 
     private static string StreamType(string key)

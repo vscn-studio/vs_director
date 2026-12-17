@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using VSDirector.Data;
 
 internal static class ReplayPositionChecks
@@ -56,6 +57,7 @@ internal static class ReplayPositionChecks
         }
 
         CheckDetailPage();
+        CheckDetailReadOverhead();
     }
 
     private static void CheckDetailPage()
@@ -122,7 +124,12 @@ internal static class ReplayPositionChecks
         // Unchanged IDs resolve to independent arrays and cannot mutate another sample.
         decoded[0].RightHandItem[0] = 99;
         decoded[0].EquipmentItems[0][0] = 98;
-        if (decoded[1].RightHandItem[0] != 1 || decoded[1].EquipmentItems[0][0] != 1)
+        decoded[2].LeftHandItem[0] = 97;
+        decoded[2].BackpackItems[1][0] = 96;
+        decoded[2].EquipmentItems.Clear();
+        if (decoded[0].BackpackItems[0][0] != 1
+            || decoded[1].RightHandItem[0] != 1 || decoded[1].EquipmentItems[0][0] != 1
+            || decoded[2].RightHandItem[0] != 7 || !ItemsEqual(poses[3], decoded[3]))
             throw new InvalidDataException("Decoded samples share mutable item payloads.");
 
         byte[] corrupt = stream.ToArray();
@@ -145,6 +152,71 @@ internal static class ReplayPositionChecks
         try { _ = ReplayDetailPage.Read(new MemoryStream(corrupt, writable: false), poses.Select(p => p.TimeSeconds).ToArray()); }
         catch (InvalidDataException) { invalidIndexRejected = true; }
         if (!invalidIndexRejected) throw new InvalidDataException("Invalid item definition index was accepted.");
+    }
+
+    private static void CheckDetailReadOverhead()
+    {
+        // The same compact segment is decoded in both paths. Empty slots
+        // should only add page metadata, even when the segment is large.
+        var poses = new DirectorReplayActorSample[64];
+        var times = new double[poses.Length];
+        for (int i = 0; i < poses.Length; i++)
+        {
+            times[i] = i / 30d;
+            poses[i] = new() { TimeSeconds = times[i], ClimbingOnFace = new string((char)('a' + i % 26), 512) };
+        }
+        using var compact = new MemoryStream();
+        DirectorReplaySampleCodec.WriteCompact(compact, poses, omitPosition: true, omitItems: true);
+        using var page = new MemoryStream();
+        page.Write([0xff, 0xff, 0xff]);
+        long pageStart = page.Position;
+        ReplayDetailPage.Write(page, poses);
+        int lengthOffset = checked((int)(page.Length - compact.Length - sizeof(int)));
+        int payloadBytes = checked((int)compact.Length);
+        if (!page.GetBuffer().AsSpan(lengthOffset + sizeof(int), payloadBytes)
+                .SequenceEqual(compact.GetBuffer().AsSpan(0, payloadBytes)))
+            throw new InvalidDataException("The compact control segment differs from the detail page.");
+
+        long Measure(bool full)
+        {
+            Stream input = full ? page : compact;
+            input.Position = full ? pageStart : 0;
+            long start = GC.GetAllocatedBytesForCurrentThread();
+            var rows = full ? ReplayDetailPage.Read(input, times) : DirectorReplaySampleCodec.ReadCompact(input, times);
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - start;
+            if (input.Position != input.Length || rows[^1].ClimbingOnFace != poses[^1].ClimbingOnFace)
+                throw new InvalidDataException("Compact decoding ignored the stream offset or end of the page.");
+            rows[0].EquipmentItems.Add([1]);
+            rows[0].BackpackItems.Add([2]);
+            if (rows[0].EquipmentItems.Count != 1 || rows[1].EquipmentItems.Count != 0 || rows[1].BackpackItems.Count != 0)
+                throw new InvalidDataException("Decoded empty inventories share mutable lists.");
+            return allocated;
+        }
+
+        long bestCompact = long.MaxValue, bestPage = long.MaxValue;
+        for (int i = 0; i < 5; i++)
+        {
+            bestCompact = Math.Min(bestCompact, Measure(false));
+            bestPage = Math.Min(bestPage, Measure(true));
+        }
+        if (bestPage - bestCompact > 8192)
+            throw new InvalidDataException($"Reading empty inventory rows allocated {bestPage - bestCompact} extra bytes.");
+
+        void RejectLength(int declared)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(page.GetBuffer().AsSpan(lengthOffset), declared);
+            page.Position = pageStart;
+            try { ReplayDetailPage.Read(page, times); }
+            catch (InvalidDataException) { return; }
+            throw new InvalidDataException($"Accepted malformed compact payload length {declared}.");
+        }
+        RejectLength(-1);
+        RejectLength(int.MaxValue);
+        RejectLength(payloadBytes - 1);
+        RejectLength(payloadBytes + 1);
+        BinaryPrimitives.WriteInt32LittleEndian(page.GetBuffer().AsSpan(lengthOffset), payloadBytes);
+        Measure(true);
+        Console.WriteLine($"PASS V3 detail decode overhead {bestPage - bestCompact} B over compact for {poses.Length} rows ({payloadBytes} B payload)");
     }
 
     private static bool ItemsEqual(DirectorReplayActorSample expected, DirectorReplayActorSample actual)

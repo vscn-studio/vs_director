@@ -15,6 +15,11 @@ internal static class ReplayDetailPage
     private const int MaximumDetailBytes = 64 * 1024 * 1024;
     private static readonly byte[] Empty = [];
 
+    // The item deltas precede the compact pose stream. Only retain their
+    // values until ReadCompact has created the editable samples.
+    private readonly record struct ItemRow(byte[] Right, byte[] Left,
+        List<byte[]>? Equipment, List<byte[]>? Backpack);
+
     private sealed class ItemComparer : IEqualityComparer<byte[]>
     {
         public bool Equals(byte[]? left, byte[]? right)
@@ -31,10 +36,25 @@ internal static class ReplayDetailPage
 
     internal static long Write(Stream output, DirectorReplayActorSample[] poses)
     {
+        using var compact = new MemoryStream();
+        using var items = new MemoryStream();
+        return Write(output, poses, compact, items);
+    }
+
+    // The V3 writer reuses these small scratch streams across adjacent pages.
+    // Their lifetime remains confined to one synchronous container write.
+    internal static long Write(Stream output, DirectorReplayActorSample[] poses,
+        MemoryStream compact, MemoryStream items)
+    {
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(poses);
+        ArgumentNullException.ThrowIfNull(compact);
+        ArgumentNullException.ThrowIfNull(items);
         if (!output.CanWrite || poses.Length is < 1 or > MaximumSamples)
             throw new InvalidDataException("Invalid replay detail page.");
+        if (!compact.CanRead || !compact.CanWrite || !compact.CanSeek
+            || !items.CanRead || !items.CanWrite || !items.CanSeek)
+            throw new ArgumentException("Replay detail scratch streams must be readable, writable and seekable.");
 
         var definitionIds = new Dictionary<byte[], int>(new ItemComparer());
         var definitions = new List<byte[]> { Empty };
@@ -59,7 +79,7 @@ internal static class ReplayDetailPage
             return id;
         }
 
-        using var compact = new MemoryStream();
+        Reset(compact);
         long expandedEstimate = DirectorReplaySampleCodec.WriteCompact(compact, poses,
             omitPosition: true, omitItems: true);
         if (compact.Length > MaximumDetailBytes)
@@ -77,7 +97,7 @@ internal static class ReplayDetailPage
             foreach (byte[]? item in pose.BackpackItems) ItemId(item);
         }
         long expandedItemEstimate = 0;
-        using var items = new MemoryStream();
+        Reset(items);
         using (var writer = new BinaryWriter(items, System.Text.Encoding.UTF8, leaveOpen: true))
         {
             writer.Write(Magic);
@@ -128,6 +148,12 @@ internal static class ReplayDetailPage
         return expandedEstimate + expandedItemEstimate;
     }
 
+    private static void Reset(MemoryStream stream)
+    {
+        stream.Position = 0;
+        stream.SetLength(0);
+    }
+
     internal static DirectorReplayActorSample[] Read(Stream input, double[] times)
     {
         ArgumentNullException.ThrowIfNull(input);
@@ -158,7 +184,7 @@ internal static class ReplayDetailPage
                 if (length < 0 || length > MaximumItemBytes || length > totalPayloadBytes - bytesRead
                     || length > input.Length - input.Position)
                     throw new InvalidDataException("Invalid replay item definition length.");
-                var data = new byte[length];
+                byte[] data = length == 0 ? Empty : GC.AllocateUninitializedArray<byte>(length);
                 input.ReadExactly(data);
                 definitions[i] = data;
                 bytesRead += length;
@@ -168,52 +194,42 @@ internal static class ReplayDetailPage
             if (bytesRead != totalPayloadBytes)
                 throw new InvalidDataException("Replay item definition byte count differs.");
 
-            var result = new DirectorReplayActorSample[times.Length];
-            byte[] previousRight = Empty;
-            byte[] previousLeft = Empty;
-            byte[][] previousEquipment = [];
-            byte[][] previousBackpack = [];
-            for (int row = 0; row < result.Length; row++)
+            var rows = ArrayPool<ItemRow>.Shared.Rent(times.Length);
+            try
             {
-                byte[] right = ReadHand(reader, previousRight, definitions, first: row == 0);
-                byte[] left = ReadHand(reader, previousLeft, definitions, first: row == 0);
-                byte[][] equipment = ReadSlots(reader, previousEquipment, definitions,
-                    MaximumEquipmentSlots, first: row == 0);
-                byte[][] backpack = ReadSlots(reader, previousBackpack, definitions,
-                    MaximumBackpackSlots, first: row == 0);
-                result[row] = new DirectorReplayActorSample
+                var previous = new ItemRow(Empty, Empty, null, null);
+                for (int i = 0; i < times.Length; i++)
                 {
-                    TimeSeconds = times[row],
-                    RightHandItem = right,
-                    LeftHandItem = left,
-                    EquipmentItems = new(equipment),
-                    BackpackItems = new(backpack)
-                };
-                previousRight = right;
-                previousLeft = left;
-                previousEquipment = equipment;
-                previousBackpack = backpack;
-            }
+                    previous = new ItemRow(
+                        ReadHand(reader, previous.Right, definitions, first: i == 0),
+                        ReadHand(reader, previous.Left, definitions, first: i == 0),
+                        ReadSlots(reader, previous.Equipment, definitions, MaximumEquipmentSlots, first: i == 0),
+                        ReadSlots(reader, previous.Backpack, definitions, MaximumBackpackSlots, first: i == 0));
+                    rows[i] = previous;
+                }
 
-            int compactLength = reader.ReadInt32();
-            if (compactLength < 0 || compactLength > MaximumDetailBytes
-                || compactLength != input.Length - input.Position)
-                throw new InvalidDataException("Invalid replay detail payload length.");
-            byte[] compactBytes = GC.AllocateUninitializedArray<byte>(compactLength);
-            input.ReadExactly(compactBytes);
-            using var compact = new MemoryStream(compactBytes, writable: false);
-            DirectorReplayActorSample[] details = DirectorReplaySampleCodec.ReadCompact(compact, times);
-            if (compact.Position != compact.Length)
-                throw new InvalidDataException("Unexpected trailing replay detail data.");
+                // The compact payload must occupy the exact remainder of this
+                // page. ReadCompact consumes the stream from here through EOF.
+                int compactLength = reader.ReadInt32();
+                if (compactLength < 0 || compactLength > MaximumDetailBytes
+                    || compactLength != input.Length - input.Position)
+                    throw new InvalidDataException("Invalid replay detail payload length.");
+                DirectorReplayActorSample[] details = DirectorReplaySampleCodec.ReadCompact(input, times);
+                if (input.Position != input.Length)
+                    throw new InvalidDataException("Unexpected trailing replay detail data.");
 
-            for (int i = 0; i < result.Length; i++)
-            {
-                details[i].RightHandItem = result[i].RightHandItem;
-                details[i].LeftHandItem = result[i].LeftHandItem;
-                details[i].EquipmentItems = result[i].EquipmentItems;
-                details[i].BackpackItems = result[i].BackpackItems;
+                for (int i = 0; i < details.Length; i++)
+                {
+                    var sample = details[i];
+                    ref readonly ItemRow row = ref rows[i];
+                    sample.RightHandItem = row.Right;
+                    sample.LeftHandItem = row.Left;
+                    sample.EquipmentItems = row.Equipment ?? EmptySlots(sample.EquipmentItems);
+                    sample.BackpackItems = row.Backpack ?? EmptySlots(sample.BackpackItems);
+                }
+                return details;
             }
-            return details;
+            finally { ArrayPool<ItemRow>.Shared.Return(rows, clearArray: true); }
         }
         catch (EndOfStreamException exception)
         {
@@ -268,27 +284,33 @@ internal static class ReplayDetailPage
         }
     }
 
-    private static byte[][] ReadSlots(
+    // Compact samples normally own distinct empty lists. Keep these when no
+    // slots were recorded, ignoring any item data from the compact stream.
+    private static List<byte[]> EmptySlots(List<byte[]>? existing)
+        => existing is { Count: 0 } ? existing : [];
+
+    private static List<byte[]>? ReadSlots(
         BinaryReader reader,
-        byte[][] previous,
+        List<byte[]>? previous,
         byte[][] definitions,
         int maximum,
         bool first)
     {
         bool countChanged = reader.ReadBoolean();
         if (first && !countChanged) throw new InvalidDataException("First replay slot state must be self-contained.");
-        int count = countChanged ? reader.Read7BitEncodedInt() : previous.Length;
+        int previousCount = previous?.Count ?? 0;
+        int count = countChanged ? reader.Read7BitEncodedInt() : previousCount;
         if (count < 0 || count > maximum) throw new InvalidDataException("Invalid replay item slot count.");
-        var result = new byte[count][];
-        if (!countChanged) previous.AsSpan().CopyTo(result);
+        if (count == 0) return null;
+        var result = new List<byte[]>(count);
         for (int i = 0; i < count; i++)
         {
             bool changed = reader.ReadBoolean();
             if (first && !changed) throw new InvalidDataException("First replay slot must be self-contained.");
             if (changed)
-                result[i] = CloneDefinition(ReadItemId(reader, definitions), definitions);
-            else if (i < previous.Length)
-                result[i] = CloneValue(previous[i]);
+                result.Add(CloneDefinition(ReadItemId(reader, definitions), definitions));
+            else if (i < previousCount)
+                result.Add(CloneValue(previous![i]));
             else
                 throw new InvalidDataException("A newly added replay slot has no value.");
         }

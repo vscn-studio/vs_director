@@ -439,74 +439,31 @@ public sealed class DirectorReplayActorSample
 
     internal DirectorReplayActorSample DeepClone(bool includeAnimationStates)
     {
-        return new DirectorReplayActorSample
-        {
-            TimeSeconds = TimeSeconds,
-            X = X,
-            Y = Y,
-            Z = Z,
-            Dimension = Dimension,
-            Yaw = Yaw,
-            Pitch = Pitch,
-            Roll = Roll,
-            HeadYaw = HeadYaw,
-            HeadPitch = HeadPitch,
-            BodyYaw = BodyYaw,
-            HasThirdPersonPose = HasThirdPersonPose,
-            ThirdPersonBodyYaw = ThirdPersonBodyYaw,
-            ThirdPersonHeadYaw = ThirdPersonHeadYaw,
-            ThirdPersonHeadPitch = ThirdPersonHeadPitch,
-            HasMotion = HasMotion,
-            MotionX = MotionX,
-            MotionY = MotionY,
-            MotionZ = MotionZ,
-            HasRenderState = HasRenderState,
-            OnGround = OnGround,
-            FeetInLiquid = FeetInLiquid,
-            Swimming = Swimming,
-            ClimbingOnFace = ClimbingOnFace,
-            LocalEyePosX = LocalEyePosX,
-            LocalEyePosY = LocalEyePosY,
-            LocalEyePosZ = LocalEyePosZ,
-            SelectionBoxY2 = SelectionBoxY2,
-            CollisionBoxY2 = CollisionBoxY2,
-            HasItemRenderState = HasItemRenderState,
-            ItemRenderElapsedMilliseconds = ItemRenderElapsedMilliseconds,
-            ItemTouchGroundAgeMilliseconds = ItemTouchGroundAgeMilliseconds,
-            ItemScaleRandom = ItemScaleRandom,
-            ItemYawRandom = ItemYawRandom,
-            ItemRenderXAngle = ItemRenderXAngle,
-            ItemRenderYAngle = ItemRenderYAngle,
-            ItemRenderZAngle = ItemRenderZAngle,
-            ItemRenderAccumulator = ItemRenderAccumulator,
-            HasAgentState = HasAgentState,
-            BodyYawServer = BodyYawServer,
-            HasPlayerState = HasPlayerState,
-            HasPlayerPostureState = HasPlayerPostureState,
-            CanStandUp = CanStandUp,
-            Controls = Controls,
-            ServerControls = ServerControls,
-            HandUse = HandUse,
-            ServerHandUse = ServerHandUse,
-            WalkYaw = WalkYaw,
-            WalkPitch = WalkPitch,
-            RightHandItem = RightHandItem is null ? Array.Empty<byte>() : (byte[])RightHandItem.Clone(),
-            LeftHandItem = LeftHandItem is null ? Array.Empty<byte>() : (byte[])LeftHandItem.Clone(),
-            EquipmentItems = CloneItemList(EquipmentItems),
-            BackpackItems = CloneItemList(BackpackItems),
-            Animations = Animations is null ? new List<string>() : new List<string>(Animations),
-            AnimationStates = !includeAnimationStates
-                ? new List<DirectorReplayAnimationSample>()
-                : AnimationStates is null
-                ? new List<DirectorReplayAnimationSample>()
-                : AnimationStates.Where(state => state is not null).Select(state => state.DeepClone()).ToList()
-        };
+        // Delta decoding clones the preceding pose once per row. Keep all
+        // scalar fields and immutable strings, but detach every mutable value.
+        var clone = (DirectorReplayActorSample)MemberwiseClone();
+        clone.RightHandItem = CopyItem(RightHandItem);
+        clone.LeftHandItem = CopyItem(LeftHandItem);
+        clone.EquipmentItems = CloneItemList(EquipmentItems);
+        clone.BackpackItems = CloneItemList(BackpackItems);
+        clone.Animations = Animations is null ? new() : new(Animations);
+        clone.AnimationStates = new(includeAnimationStates ? AnimationStates?.Count ?? 0 : 0);
+        if (includeAnimationStates && AnimationStates is not null)
+            foreach (var state in AnimationStates)
+                if (state is not null) clone.AnimationStates.Add(state.DeepClone());
+        return clone;
     }
 
-    private static List<byte[]> CloneItemList(IReadOnlyList<byte[]>? items)
-        => items is null
-            ? new List<byte[]>()
-            : items.Select(item => item is null ? Array.Empty<byte>() : (byte[])item.Clone()).ToList();
+    private static byte[] CopyItem(byte[]? data)
+        => data is { Length: > 0 } ? (byte[])data.Clone() : Array.Empty<byte>();
+
+    private static List<byte[]> CloneItemList(List<byte[]>? items)
+    {
+        var clone = new List<byte[]>(items?.Count ?? 0);
+        if (items is not null)
+            foreach (var item in items) clone.Add(CopyItem(item));
+        return clone;
+    }
 }
 
 public sealed class DirectorReplayAnimationSample
