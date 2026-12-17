@@ -6105,12 +6105,11 @@ internal sealed partial class DirectorReplayManager : IDisposable
         string playerUid = workflowGhost
             ? string.Empty
             : entity is EntityPlayer player ? player.PlayerUID ?? string.Empty : string.Empty;
-        string baseActorKey = workflowGhost
+        string? baseActorKey = workflowGhost
             ? workflowActorKey!
-            : playerUid.Length > 0 ? "player:" + playerUid : "entity:" + entity.EntityId;
-        string actorKey = baseActorKey;
-        if (playerUid.Length > 0
-            && actors.TryGetValue(actorKey, out DirectorReplayActorTrack? existingPlayer))
+            : playerUid.Length > 0 ? "player:" + playerUid : null;
+        if (playerUid.Length > 0 && baseActorKey is not null
+            && actors.TryGetValue(baseActorKey, out DirectorReplayActorTrack? existingPlayer))
         {
             return existingPlayer;
         }
@@ -6136,6 +6135,8 @@ internal sealed partial class DirectorReplayManager : IDisposable
             recordingEntityActors.Remove(entity.EntityId);
         }
 
+        baseActorKey ??= "entity:" + entity.EntityId;
+        string actorKey = baseActorKey;
         bool reusableTransient = IsReusableTransientCaptureEntity(entity);
         bool canUseTransientReserve = workflowGhost
             || playerUid.Length > 0
