@@ -124,6 +124,8 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
         pendingLiveRealityObservations = new();
     private bool liveRealityObservationTaskQueued;
     private int nextBlockEvent;
+    private double cachedBlockTime = double.NaN;
+    private int cachedBlockEnd;
     private IEnumerator<DirectorReplayBlockEvent>? indexedSeek;
     private DirectorReplayBlockEvent? nextIndexedChange;
     private bool UseIndexedSeek => document.Pages is not null && (document.HasHistoricalBaselines || document.WorldSnapshot.Chunks.All(c => c.CapturedAtSeconds == 0));
@@ -185,7 +187,7 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
         blockEventsByPosition = document.Pages is { } pages
             ? pages.BlockPositions.ToDictionary(
                 item => new BlockKey(item.X, item.Y, item.Z, item.Dimension),
-                item => (IReadOnlyList<DirectorReplayBlockEvent>)new DirectorReplayList<DirectorReplayBlockEvent>(item.Indices.Length, index => document.BlockEvents[item.Indices[index]]))
+                item => PositionHistory(item.Indices))
             : document.BlockEvents
             .GroupBy(change => new BlockKey(change.X, change.Y, change.Z, change.Dimension))
             .ToDictionary(
@@ -204,6 +206,23 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
         if (!document.HasHistoricalBaselines) RepairLegacyPlacements();
         recordedChangesByChunk = blockEventsByPosition.Keys.Where(k => k.Dimension == document.WorldSnapshot.Dimension)
             .GroupBy(k => new ReplayChunkKey(k.X >> 5, k.Y >> 5, k.Z >> 5)).ToDictionary(g => g.Key, g => g.ToArray());
+    }
+
+    private IReadOnlyList<DirectorReplayBlockEvent> PositionHistory(int[] indices)
+    {
+        // Position entries store sorted global ordinals, including distinct
+        // ordinals for changes with the same timestamp. Search those ordinals
+        // before loading the chosen event's payload.
+        return new DirectorReplayList<DirectorReplayBlockEvent>(
+            indices.Length,
+            index => document.BlockEvents[indices[index]],
+            (time, inclusive) =>
+            {
+                int end = inclusive ? BlockEnd(time)
+                    : DirectorReplayTimeSearch.LowerBound(document.BlockEvents, time, static change => change.TimeSeconds);
+                int at = Array.BinarySearch(indices, end);
+                return at >= 0 ? at : ~at;
+            });
     }
 
     private void RepairLegacyPlacements()
@@ -234,7 +253,13 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
             // Leave all intermediate voxel states backed by the original replay pages.
             blockEventsByPosition[key] = new DirectorReplayList<DirectorReplayBlockEvent>(
                 history.Count + (removed is null ? 0 : 1),
-                i => i == 0 ? empty : i == history.Count ? removed! : history[i]);
+                i => i == 0 ? empty : i == history.Count ? removed! : history[i],
+                (time, inclusive) => removed is not null
+                    && (inclusive ? removed.TimeSeconds <= time : removed.TimeSeconds < time)
+                        ? history.Count + 1
+                        : inclusive
+                            ? DirectorReplayTimeSearch.UpperBound(history, time, static change => change.TimeSeconds)
+                            : DirectorReplayTimeSearch.LowerBound(history, time, static change => change.TimeSeconds));
         }
         legacyCompletions.Sort((a, b) => a.TimeSeconds.CompareTo(b.TimeSeconds));
     }
@@ -1008,7 +1033,8 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
 
     private bool HasPendingEvent(double timeSeconds)
         => nextIndexedChange is not null || (nextBlockEvent < document.BlockEvents.Count
-            && document.BlockEvents[nextBlockEvent].TimeSeconds <= timeSeconds + 0.000001d)
+            && (document.BlockEvents.IsPaged ? nextBlockEvent < LastEventAtOrBefore(timeSeconds)
+                : document.BlockEvents[nextBlockEvent].TimeSeconds <= timeSeconds + 0.000001d))
             || (nextDeferredBlock is not null && nextDeferredBlock.TimeSeconds <= timeSeconds + 0.000001d)
             || (historicalChunkIndex < historicalChunks.Length && historicalChunks[historicalChunkIndex].CapturedAtSeconds <= timeSeconds + 0.000001d);
 
@@ -1081,31 +1107,24 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
     }
 
     private int LastEventAtOrBefore(double timeSeconds)
-    {
-        int low = 0;
-        int high = document.BlockEvents.Count;
-        while (low < high)
-        {
-            int middle = low + (high - low) / 2;
-            if (document.BlockEvents[middle].TimeSeconds <= timeSeconds + 0.000001d)
-            {
-                low = middle + 1;
-            }
-            else
-            {
-                high = middle;
-            }
-        }
+        => BlockEnd(timeSeconds + 0.000001d);
 
-        return low;
+    private int BlockEnd(double time)
+    {
+        // All positions in one seek share the same exclusive global boundary.
+        var events = document.BlockEvents;
+        if (events.IsPaged && cachedBlockTime == time) return cachedBlockEnd;
+        int end = DirectorReplayTimeSearch.UpperBound(events, time, static change => change.TimeSeconds);
+        if (events.IsPaged)
+        {
+            cachedBlockEnd = end;
+            cachedBlockTime = time;
+        }
+        return end;
     }
 
     private static int LastPositionEvent(IReadOnlyList<DirectorReplayBlockEvent> changes, double time)
-    {
-        int lo = 0, hi = changes.Count;
-        while (lo < hi) { int mid = lo + (hi - lo) / 2; if (changes[mid].TimeSeconds <= time + 0.000001d) lo = mid + 1; else hi = mid; }
-        return lo - 1;
-    }
+        => DirectorReplayTimeSearch.UpperBound(changes, time + 0.000001d, static change => change.TimeSeconds) - 1;
 
     private IEnumerable<DirectorReplayBlockEvent> IndexedStateAt(double time)
     {

@@ -4,6 +4,13 @@ public sealed class DirectorReplayDocument
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public DirectorReplayPages? Pages { get; internal set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal bool UseV3Pages { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public ReplayCaptureSettings? CaptureSettings { get; set; }
+
+    internal DirectorReplayList<ReplayActorEvent> ActorEvents { get; set; } = new();
+    internal DirectorReplayList<ReplayWeatherEvent> WeatherEvents { get; set; } = new();
     // 23: ColorGrade and Title element tracks, and new element keyframe and camera
     // clip fields (EndsElement, EndsShot, tracking modes, time effects, follow blend).
     // An older reader drops tracks it does not know, so it must reject these files.
@@ -81,6 +88,10 @@ public sealed class DirectorReplayDocument
         return new DirectorReplayDocument
         {
             SchemaVersion = SchemaVersion,
+            UseV3Pages = UseV3Pages,
+            CaptureSettings = CaptureSettings,
+            ActorEvents = new(ActorEvents.Select(item => item with { })),
+            WeatherEvents = new(WeatherEvents.Select(item => item with { })),
             RecordedGameVersion = RecordedGameVersion,
             NativePayloadVersion = NativePayloadVersion,
             Id = Id,
@@ -129,6 +140,49 @@ public sealed class DirectorReplayDocument
                 : Actors.Where(actor => actor is not null).Select(actor => actor.DeepClone()).ToList()
         };
     }
+}
+
+public sealed record ReplayCaptureSettings(
+    double SampleRate,
+    double EntityStateRate,
+    int MaximumActors,
+    bool CaptureWorld,
+    int SnapshotRadiusChunks,
+    bool CaptureParticles,
+    bool CaptureSounds,
+    long StopwatchStartMilliseconds,
+    string SourceClock = "client-in-world-ms");
+
+internal enum ReplayActorEventKind
+{
+    Spawn,
+    AnimationStart,
+    AnimationStop,
+    RightHand,
+    LeftHand,
+    Equipment,
+    Backpack,
+    Despawn
+}
+
+internal sealed record ReplayActorEvent
+{
+    public double TimeSeconds { get; set; }
+    public int TrackId { get; set; }
+    public ReplayActorEventKind Kind { get; set; }
+    public int Slot { get; set; }
+    public string Code { get; set; } = string.Empty;
+    public string StateCode { get; set; } = string.Empty;
+}
+
+public sealed record ReplayWeatherEvent
+{
+    public double TimeSeconds { get; set; }
+    public int Dimension { get; set; }
+    public int ChunkX { get; set; }
+    public int ChunkZ { get; set; }
+    public float Rainfall { get; set; }
+    public float WindSpeed { get; set; }
 }
 
 public sealed class DirectorReplayMarker
@@ -195,6 +249,10 @@ public sealed class DirectorReplayActorTrack
     public int SimulationRange { get; set; }
     public int EquipmentSlotCapacity { get; set; }
     public int BackpackSlotCapacity { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal DirectorReplayList<DirectorReplayActorPosition>? Positions { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal Func<int, double>? PositionTimeAt;
 
     private byte[] initialState = [];
     internal Func<byte[]>? InitialStateReader;

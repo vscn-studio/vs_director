@@ -13,6 +13,14 @@ internal static class DirectorReplaySampleCodec
     private static readonly Dictionary<string, JsonPropertyInfo> ByName = Fields.ToDictionary(p => p.Name);
     private static readonly JsonPropertyInfo[] CompactFields = Fields
         .Where(p => p.Name != nameof(DirectorReplayActorSample.AnimationStates)).ToArray();
+    private static readonly JsonPropertyInfo[] DetailFields = CompactFields
+        .Where(p => p.Name is not (nameof(DirectorReplayActorSample.X) or nameof(DirectorReplayActorSample.Y)
+            or nameof(DirectorReplayActorSample.Z) or nameof(DirectorReplayActorSample.Dimension))).ToArray();
+    private static readonly JsonPropertyInfo[] PositionOnlyDetailFields = DetailFields
+        .Where(p => p.Name is not (nameof(DirectorReplayActorSample.RightHandItem)
+            or nameof(DirectorReplayActorSample.LeftHandItem)
+            or nameof(DirectorReplayActorSample.EquipmentItems)
+            or nameof(DirectorReplayActorSample.BackpackItems))).ToArray();
     private static readonly Dictionary<string, JsonPropertyInfo> CompactByName = CompactFields.ToDictionary(p => p.Name);
     private static readonly JsonPropertyInfo[] AnimationFields = Options.GetTypeInfo(typeof(DirectorReplayAnimationSample)).Properties.ToArray();
     private static readonly AnimationDefinitionComparer DefinitionComparer = new();
@@ -57,7 +65,8 @@ internal static class DirectorReplaySampleCodec
     /// samples carry a definition index plus their changing playback values. Segment
     /// boundaries remain self-contained, so seeking never needs an earlier page.
     /// </summary>
-    internal static long WriteCompact(Stream output, DirectorReplayActorSample[] samples)
+    internal static long WriteCompact(Stream output, DirectorReplayActorSample[] samples,
+        bool omitPosition = false, bool omitItems = false)
     {
         var definitionIds = new Dictionary<DirectorReplayAnimationSample, int>(DefinitionComparer);
         var definitions = new List<DirectorReplayAnimationSample>();
@@ -88,9 +97,10 @@ internal static class DirectorReplaySampleCodec
         writer.WritePropertyName("s");
         writer.WriteStartArray();
 
-        var previous = new object?[CompactFields.Length];
-        for (int j = 0; j < CompactFields.Length; j++) previous[j] = CompactFields[j].Get!(Defaults);
-        var sizes = CompactFields.Select(field =>
+        var fields = omitItems ? PositionOnlyDetailFields : omitPosition ? DetailFields : CompactFields;
+        var previous = new object?[fields.Length];
+        for (int j = 0; j < fields.Length; j++) previous[j] = fields[j].Get!(Defaults);
+        var sizes = fields.Select(field =>
             (long)System.Text.Encoding.UTF8.GetByteCount(field.Name) + 3
             + JsonSerializer.SerializeToUtf8Bytes(field.Get!(Defaults), field.PropertyType, Options).Length).ToArray();
         int previousAnimationKind = 0; // Empty lists are the default sample value.
@@ -98,9 +108,9 @@ internal static class DirectorReplaySampleCodec
         for (int i = 0; i < samples.Length; i++)
         {
             writer.WriteStartObject();
-            for (int j = 0; j < CompactFields.Length; j++)
+            for (int j = 0; j < fields.Length; j++)
             {
-                var field = CompactFields[j];
+                var field = fields[j];
                 object? value = field.Get!(samples[i]);
                 if (!Equal(previous[j], value))
                 {

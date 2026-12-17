@@ -75,10 +75,12 @@ internal sealed class DirectorReplayServerMotionBuffer
     // Native interpolation uses tick * 1/15 second in both supported game versions.
     internal int Recover(
         DirectorReplayActorTrack track, DirectorReplayActorSample right, int maximum,
-        long deadline = long.MaxValue)
+        long deadline = long.MaxValue,
+        DirectorReplayActorSample? previousSample = null,
+        Action<DirectorReplayActorSample>? captureRecovered = null)
     {
-        if (count < 2 || maximum <= 0 || track.Samples.Count == 0) return 0;
-        DirectorReplayActorSample left = track.Samples[^1];
+        if (count < 2 || maximum <= 0 || (previousSample is null && track.Samples.Count == 0)) return 0;
+        DirectorReplayActorSample left = previousSample ?? track.Samples[^1];
         double gap = right.TimeSeconds - left.TimeSeconds;
         if (gap < 0.1d || left.Dimension != right.Dimension) return 0;
         times[count - 1] = Math.Min(right.TimeSeconds, At(count - 1).ArrivalSeconds);
@@ -110,7 +112,8 @@ internal sealed class DirectorReplayServerMotionBuffer
             var sample = new DirectorReplayActorSample();
             DirectorReplayMath.InterpolateSample(track, left, right, time, sample);
             point.ApplyTo(sample);
-            track.Samples.Add(sample);
+            if (captureRecovered is null) track.Samples.Add(sample);
+            else captureRecovered(sample);
             recovered++;
         }
         return recovered;

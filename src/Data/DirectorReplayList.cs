@@ -11,7 +11,9 @@ public sealed class DirectorReplayList<T> : IList<T>, IReadOnlyList<T>
     private readonly Func<double, bool, int>? searchTime;
     public DirectorReplayList() { items = new(); }
     public DirectorReplayList(IEnumerable<T> source) { items = source.ToList(); }
-    internal DirectorReplayList(int count, Func<int, T> read, Func<double, bool, int>? searchTime = null) { this.count = count; this.read = read; this.searchTime = searchTime; }
+    internal Func<int, double>? IndexedTime { get; }
+    internal DirectorReplayList(int count, Func<int, T> read, Func<double, bool, int>? searchTime = null, Func<int, double>? timeAt = null)
+    { this.count = count; this.read = read; this.searchTime = searchTime; IndexedTime = timeAt; }
     internal bool TrySearchTime(double time, bool inclusive, out int index)
     { index = searchTime?.Invoke(time, inclusive) ?? -1; return searchTime is not null; }
     public static implicit operator DirectorReplayList<T>(List<T> source) => new(source);

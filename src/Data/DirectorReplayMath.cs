@@ -29,6 +29,16 @@ public static class DirectorReplayMath
         DirectorReplayDocument result = new()
         {
             SchemaVersion = DirectorReplayDocument.CurrentSchemaVersion,
+            UseV3Pages = source?.UseV3Pages ?? false,
+            CaptureSettings = source?.CaptureSettings,
+            ActorEvents = source?.ActorEvents is null
+                ? new()
+                : new(source.ActorEvents.Select(item => item with { })),
+            WeatherEvents = source?.WeatherEvents is null
+                ? new()
+                : new(WithCancellation(source.WeatherEvents, cancellationToken)
+                    .Select(item => item with { TimeSeconds = NormalizeNonNegative(item.TimeSeconds) })
+                    .OrderBy(item => item.TimeSeconds)),
             RecordedGameVersion = source?.RecordedGameVersion ?? string.Empty,
             NativePayloadVersion = source?.NativePayloadVersion ?? 0,
             Id = source?.Id is { } id && id != Guid.Empty ? id : Guid.NewGuid(),
@@ -142,6 +152,7 @@ public static class DirectorReplayMath
             result.BlockEvents.LastOrDefault()?.TimeSeconds ?? 0d,
             result.ParticleEvents.LastOrDefault()?.TimeSeconds ?? 0d,
             result.SoundEvents.LastOrDefault()?.TimeSeconds ?? 0d,
+            result.WeatherEvents.LastOrDefault()?.TimeSeconds ?? 0d,
             result.VoiceFrames.LastOrDefault()?.TimeSeconds ?? 0d,
             result.ClockSamples.LastOrDefault()?.TimeSeconds ?? 0d
         }.Max();
@@ -390,37 +401,58 @@ public static class DirectorReplayMath
             return false;
         }
 
+        var positions = actor.Positions;
+        var timeAt = actor.PositionTimeAt;
+        if (positions is not null && (positions.Count != samples.Count || timeAt is null))
+            throw new InvalidDataException("Position and sample indices disagree.");
+
         double time = double.IsFinite(timeSeconds) ? Math.Max(0d, timeSeconds) : 0d;
+        // Keep the first sample at the initial timestamp, even if it occurs twice.
         if (DirectorReplayTimeSearch.LowerBound(samples, time, static s => s.TimeSeconds) == 0)
         {
-            position = PositionOf(samples[0]);
+            position = positions is null ? PositionOf(samples[0]) : positions[0];
             return true;
         }
-        if (DirectorReplayTimeSearch.UpperBound(samples, time, static s => s.TimeSeconds) == samples.Count)
+        int high = DirectorReplayTimeSearch.UpperBound(samples, time, static s => s.TimeSeconds);
+        if (high == samples.Count)
         {
-            position = PositionOf(samples[^1]);
+            position = positions is null ? PositionOf(samples[^1]) : positions[^1];
             return true;
         }
 
-        int high = Math.Clamp(DirectorReplayTimeSearch.UpperBound(samples, time, static s => s.TimeSeconds), 1, samples.Count - 1);
         int low = high - 1;
-
-        DirectorReplayActorSample left = samples[low];
-        DirectorReplayActorSample right = samples[high];
-        double duration = right.TimeSeconds - left.TimeSeconds;
         if (!interpolate)
         {
-            position = PositionOf(left);
-            return true;
-        }
-        if (left.Dimension != right.Dimension || duration <= TimeEpsilon)
-        {
-            position = PositionOf(
-                time - left.TimeSeconds <= right.TimeSeconds - time ? left : right);
+            position = positions is null ? PositionOf(samples[low]) : positions[low];
             return true;
         }
 
-        double amount = Math.Clamp((time - left.TimeSeconds) / duration, 0d, 1d);
+        DirectorReplayActorPosition left, right;
+        double leftTime, rightTime;
+        if (positions is not null)
+        {
+            left = positions[low];
+            right = positions[high];
+            leftTime = timeAt!(low);
+            rightTime = timeAt!(high);
+        }
+        else
+        {
+            var a = samples[low];
+            var b = samples[high];
+            left = PositionOf(a);
+            right = PositionOf(b);
+            leftTime = a.TimeSeconds;
+            rightTime = b.TimeSeconds;
+        }
+        double duration = rightTime - leftTime;
+        if (left.Dimension != right.Dimension || duration <= TimeEpsilon)
+        {
+            position = time - leftTime <= rightTime - time ? left : right;
+            return true;
+        }
+
+        double amount = Math.Clamp((time - leftTime) / duration, 0d, 1d);
         position = new DirectorReplayActorPosition(
             Lerp(left.X, right.X, amount),
             Lerp(left.Y, right.Y, amount),

@@ -36,6 +36,7 @@ internal static class DirectorReplayWorldSyncChecks
         Harmony harmony = new(harmonyId);
         Type playbackType = typeof(VSDirectorModSystem).Assembly.GetType(
             "VSDirector.Replay.DirectorReplayWorldPlayback", true)!;
+        CheckIndexedWorldHistory(playbackType);
         MethodInfo getChunk = AccessTools.Method(typeof(ClientWorldMap), "GetChunk",
             [typeof(int), typeof(int), typeof(int)]);
         MethodInfo hasBaselineTime = AccessTools.Method(playbackType, "HasBaselineTime");
@@ -149,6 +150,53 @@ internal static class DirectorReplayWorldSyncChecks
             harmony.UnpatchAll(harmonyId);
             chunk = null;
         }
+    }
+
+    private static void CheckIndexedWorldHistory(Type playbackType)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"director-world-index-{Guid.NewGuid():N}.vsdreplay");
+        try
+        {
+            var source = new DirectorReplayDocument { DurationSeconds = 4097 };
+            source.WorldSnapshot.FollowCaptureArea = true;
+            for (int i = 0; i < 4096; i++)
+            {
+                // Interleave two position histories. The equal-time pair spans
+                // a page boundary and only the first member carries entity data.
+                bool target = i is >= 2303 and <= 2306 || i % 3 != 0;
+                source.BlockEvents.Add(new()
+                {
+                    X = target ? 1 : 2, TimeSeconds = i == 2304 ? 2304 : i + 1,
+                    SolidBlockId = i + 1, BlockEntityCaptured = i != 2304,
+                    BlockEntityClass = i == 2303 ? "Probe" : "",
+                    BlockEntityData = i == 2303 ? [9, 1] : []
+                });
+            }
+            DirectorReplayPages.Write(path, source);
+            var opened = DirectorReplayPages.TryOpen(path)!;
+            var pages = opened.Pages!;
+            pages.PrefetchEnabled = false;
+            object player = Activator.CreateInstance(playbackType, null, null, opened,
+                (Action<bool>)(_ => { }), (Func<bool>)(() => false))!;
+            var globalEnd = AccessTools.Method(playbackType, "LastEventAtOrBefore");
+            var lookup = AccessTools.Method(playbackType, "IndexedStateAt");
+            IEnumerable<DirectorReplayBlockEvent> At(double time)
+                => (IEnumerable<DirectorReplayBlockEvent>)lookup.Invoke(player, [time])!;
+
+            if ((int)globalEnd.Invoke(player, [2304d])! != 2305 || At(0).Any() || pages.PagesRead != 0)
+                throw new InvalidOperationException("Time or position search read payload pages or included an unobserved block.");
+            var restored = At(2304d).Single(e => e.X == 1);
+            if (restored.SolidBlockId != 2305 || !restored.BlockEntityCaptured
+                || restored.BlockEntityClass != "Probe" || !restored.BlockEntityData.AsSpan().SequenceEqual(new byte[] { 9, 1 })
+                || pages.PagesRead > 2)
+                throw new InvalidOperationException("Seek missed a tied change, lost inherited entity state or read unrelated pages.");
+            var cleared = At(2307d).Single(e => e.X == 1);
+            if (!cleared.BlockEntityCaptured || cleared.BlockEntityClass.Length != 0
+                || cleared.BlockEntityData.Length != 0 || At(2304d).Single(e => e.X == 1).BlockEntityClass != "Probe")
+                throw new InvalidOperationException("Seek lost an explicit entity removal or changed its source when rewinding.");
+            Console.WriteLine("PASS world event search uses time and position indices and preserves unknown, unchanged and cleared states");
+        }
+        finally { File.Delete(path); }
     }
 
     private static object? Read(int[] values, int[] reads, int index)

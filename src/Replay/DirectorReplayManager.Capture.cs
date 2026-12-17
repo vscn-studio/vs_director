@@ -60,13 +60,24 @@ internal sealed partial class DirectorReplayManager
                 serverMotionCaptures[entity.EntityId] = motion = new ServerMotionCapture(entity);
             motion.LastCapture = time;
         }
-        DirectorReplayActorSample? previous = track.Samples.Count > 0 ? track.Samples[^1] : null;
-        DirectorReplayActorSample sample = CaptureSample(entity, time, previous);
+        DirectorReplayActorSample? previous = recordingLatestSamples.TryGetValue(track, out var lastSample)
+            ? lastSample
+            : track.Samples.Count > 0 ? track.Samples[^1] : null;
+        DirectorReplayActorSample sample;
+        capturingInventoryFor = entity as EntityPlayer;
+        try { sample = CaptureSample(entity, time, previous); }
+        finally { capturingInventoryFor = null; }
         if (motion?.Buffer is not null && previous is not null && recoveryBudget > 0 && recoveryTicks > 0
             && time - previous.TimeSeconds > Math.Max(.1d, 1.75d / recording!.SampleRate))
         {
             long started = Stopwatch.GetTimestamp();
-            int recovered = motion.Buffer.Recover(track, sample, Math.Min(64, recoveryBudget), started + recoveryTicks);
+            int recovered = motion.Buffer.Recover(
+                track,
+                sample,
+                Math.Min(64, recoveryBudget),
+                started + recoveryTicks,
+                previous,
+                recoveredSample => StoreRecordingSample(track, recoveredSample));
             recoveryTicks -= Stopwatch.GetTimestamp() - started;
             recoveryBudget -= recovered;
             recordingRecoveredMotionSamples += recovered;
@@ -74,7 +85,23 @@ internal sealed partial class DirectorReplayManager
             // after a stall. Use the latest native position for this boundary.
             _ = recovered > 0 || motion.Buffer.TryApplyLatest(previous.TimeSeconds, time, sample);
         }
-        AddOrReplaceSample(track, sample);
+        StoreRecordingSample(track, sample);
+    }
+
+    private void StoreRecordingSample(DirectorReplayActorTrack track, DirectorReplayActorSample sample)
+    {
+        if (recordingSession is null)
+        {
+            AddOrReplaceSample(track, sample);
+            return;
+        }
+        if (recordingLatestSamples.TryGetValue(track, out var previous) && sample.HasPlayerState)
+        {
+            if (ItemDataEquals(previous.RightHandItem, sample.RightHandItem)) sample.RightHandItem = previous.RightHandItem;
+            if (ItemDataEquals(previous.LeftHandItem, sample.LeftHandItem)) sample.LeftHandItem = previous.LeftHandItem;
+        }
+        recordingSession.Capture(track, sample);
+        recordingLatestSamples[track] = sample;
     }
 
     private void PruneServerMotionCaptures(double time)
@@ -83,6 +110,7 @@ internal sealed partial class DirectorReplayManager
         foreach (var pair in serverMotionCaptures)
             if (pair.Value.LastCapture != time) expiredServerMotionCaptures.Add(pair.Key);
         foreach (long id in expiredServerMotionCaptures) serverMotionCaptures.Remove(id);
+        PruneInventoryCaptures(time);
     }
 
     private int CompareCaptureCandidates(Entity left, Entity right)

@@ -23,6 +23,7 @@ const string harmonyId = "vscn.vsdirector.patch-probe";
 if (args.Contains("--replay-capture"))
 {
     DirectorReplayCaptureChecks.Run();
+    DirectorReplayInventoryCaptureChecks.Run();
     return 0;
 }
 if (args.Contains("--obs-performance"))
@@ -69,6 +70,7 @@ if (args.Contains("--replay-world-capture"))
 if (args.Contains("--replay-world-sync"))
 {
     DirectorReplayWorldSyncChecks.Run();
+    DirectorReplayWeatherCaptureChecks.Run();
     return 0;
 }
 if (args.Contains("--replay-actions"))
@@ -158,7 +160,7 @@ Type soundPlaybackProbe = soundManagerProbe.GetNestedType("Playback", BindingFla
 object soundPlayback = RuntimeHelpers.GetUninitializedObject(soundPlaybackProbe);
 var poisonSoundHistory = (DirectorReplayList<DirectorReplaySoundEvent>)typeof(DirectorReplayList<DirectorReplaySoundEvent>)
     .GetConstructors(BindingFlags.Instance | BindingFlags.NonPublic).Single().Invoke([
-        10000, new System.Func<int, DirectorReplaySoundEvent>(_ => throw new Exception("Per-frame sound update scanned replay history")), null]);
+        10000, new System.Func<int, DirectorReplaySoundEvent>(_ => throw new Exception("Per-frame sound update scanned replay history")), null, null]);
 var cachedSound = new DirectorReplaySoundEvent { InstanceId = 1, Location = "game:sounds/probe", RelativePosition = true, Pitch = 1, Volume = 1, LowPassFilter = 1 };
 var soundParameters = new SoundParams { Pitch = 1, Volume = 1, LowPassFilter = 1 };
 var cachedSoundHandle = ProbeDispatchProxy.Create<ILoadedSound>((method, _) => method.Name == "get_Params" ? soundParameters : ProbeDispatchProxy.DefaultValue(method.ReturnType));

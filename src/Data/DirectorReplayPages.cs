@@ -6,19 +6,19 @@ namespace VSDirector.Data;
 
 /// <summary>Indexed compressed payload pages with a shared bounded cache.
 /// Only metadata is loaded eagerly; reads hold no persistent file handles.</summary>
-public sealed class DirectorReplayPages
+public sealed partial class DirectorReplayPages
 {
     public const string Suffix = ".pages";
     public const string PrimaryExtension = ".vsdreplay";
     private const uint PrimaryMagic = 0x52445356;
-    private const int PrimaryVersion = 2;
+    private const int PrimaryVersion = 3;
     private const int PrimaryPrefixBytes = 32;
     internal static bool IsPrimary(string path) => path.EndsWith(PrimaryExtension, StringComparison.OrdinalIgnoreCase);
     private const int PageSize = 256;
-    private const int StatePageSize = 16;
+    private const int StatePageSize = ReplayCheckpointPage.MaxCount;
     // Native entity snapshots can contain large mod-defined watched attributes.
     // Bound the ordinary page working set without splitting an individual state.
-    private const int StatePagePayloadLimit = 192 * 1024;
+    private const int StatePagePayloadLimit = ReplayCheckpointPage.PayloadLimit;
     private const uint Magic = 0x50445356;
     private const long CacheLimit = 16 * 1024 * 1024;
     private readonly string path;
@@ -33,6 +33,19 @@ public sealed class DirectorReplayPages
     public long CacheHits { get; private set; }
     public bool PrefetchEnabled { get; set; } = true;
     private static readonly JsonSerializerOptions Options = new() { PropertyNameCaseInsensitive = true };
+    internal int ContainerVersion => header.ContainerVersion;
+    private const int MaxPageBytes = 256 * 1024 * 1024;
+    private const int MaxPreambleBytes = 64 * 1024;
+
+    [Flags]
+    private enum Feature : ulong
+    {
+        PositionColumns = 1, BinaryCheckpoints = 2, ChunkEntities = 4,
+        ActorEvents = 8, Weather = 16, PageChecksums = 32
+    }
+
+    private sealed record Preamble(int EncodingVersion, string GameVersion, int NativeVersion, double SampleRate,
+        ReplayCaptureSettings? Quality, string SourceClock, ulong Capabilities);
 
     // The header embeds the replay document, and a reader trusts it without normalizing.
     // 4: written with replay schema 23. Readers expecting 3 ignore the cache and load the
@@ -55,13 +68,32 @@ public sealed class DirectorReplayPages
         internal int ContainerVersion { get; set; } = 1;
         public Dictionary<string, Page> Entries { get; set; } = new();
         public List<BlockIndex> Blocks { get; set; } = new();
+        public List<int[]> BlockEntityGroups { get; set; } = new();
+        public int FooterVersion { get; set; } = 1;
+        public ulong Capabilities { get; set; }
+        public Dictionary<string, int> StreamVersions { get; set; } = new();
+        public Dictionary<string, int> ActorIndex { get; set; } = new();
+        public List<ChunkIndex> Chunks { get; set; } = new();
     }
+    public sealed record ChunkIndex(int X, int Y, int Z, int Dimension, int Terrain, int[] EntityPages);
     public sealed class Page
     {
         public double[]? Times { get; set; }
+        // Integer in-world-relative 100 ns ticks. Times preserves the exact
+        // legacy double used by interpolation and editable documents.
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public long[]? TimeTicks { get; set; }
         public long Offset { get; set; }
         public int Bytes { get; set; }
         public long DecodedBytes { get; set; }
+        public string StreamType { get; set; } = string.Empty;
+        public int TrackId { get; set; } = -1;
+        public double StartSeconds { get; set; }
+        public double EndSeconds { get; set; }
+        public string Codec { get; set; } = string.Empty;
+        public long UncompressedBytes { get; set; }
+        public uint Checksum { get; set; }
+        public bool HasChecksum { get; set; }
     }
     public sealed class BlockIndex
     {
@@ -99,6 +131,17 @@ public sealed class DirectorReplayPages
             if (generation == Guid.Empty) throw new InvalidDataException("Missing replay generation.");
         }
         int prefix = primary ? PrimaryPrefixBytes : 12;
+        Preamble? preamble = null;
+        if (containerVersion >= 3)
+        {
+            int length = binary.ReadInt32();
+            if (length is < 1 or > MaxPreambleBytes || length > offset - file.Position)
+                throw new InvalidDataException("Invalid replay metadata length.");
+            preamble = JsonSerializer.Deserialize<Preamble>(binary.ReadBytes(length), Options)
+                ?? throw new InvalidDataException("Missing replay encoding metadata.");
+            if (preamble.EncodingVersion != 1) throw new NotSupportedException("Unsupported replay encoding.");
+            prefix += sizeof(int) + length;
+        }
         if (offset < prefix || offset >= file.Length) throw new InvalidDataException("Invalid replay page header offset.");
         file.Position = offset;
         using Stream stream = primary ? new BrotliStream(file, CompressionMode.Decompress, true)
@@ -112,6 +155,15 @@ public sealed class DirectorReplayPages
                 || h.Document.NativePayloadVersion is < 0 or > DirectorReplayDocument.CurrentNativePayloadVersion)
                 throw new NotSupportedException($"Unsupported indexed replay schema {h.Document.SchemaVersion} or native payload version {h.Document.NativePayloadVersion}.");
             h.Generation = generation;
+            if (preamble is not null)
+            {
+                if (h.FooterVersion != 3 || h.Capabilities != preamble.Capabilities
+                    || h.Document.RecordedGameVersion != preamble.GameVersion
+                    || h.Document.SampleRate != preamble.SampleRate || h.Document.NativePayloadVersion != preamble.NativeVersion)
+                    throw new InvalidDataException("Replay directory differs from its header.");
+                h.Document.CaptureSettings = preamble.Quality;
+                ValidateDirectory(h);
+            }
             foreach (Page entry in h.Entries.Values)
                 if (entry.Offset < prefix || entry.Bytes <= 0 || entry.Offset > offset - entry.Bytes || entry.DecodedBytes < 0)
                     throw new InvalidDataException("Invalid indexed replay payload bounds.");
@@ -127,19 +179,56 @@ public sealed class DirectorReplayPages
         var pages = new DirectorReplayPages(path, h);
         var document = h.Document;
         document.Pages = pages;
+        document.UseV3Pages = primary && containerVersion >= 3;
         document.BlockEvents = pages.List<DirectorReplayBlockEvent>("blocks");
         document.ParticleEvents = pages.List<DirectorReplayParticleEvent>("particles");
         document.SoundEvents = pages.List<DirectorReplaySoundEvent>("sounds");
         document.VoiceFrames = pages.List<DirectorReplayVoiceFrame>("voice");
         document.ClockSamples = pages.List<DirectorReplayClockSample>("clock");
+        if (containerVersion >= 3)
+        {
+            document.ActorEvents = pages.List<ReplayActorEvent>("actor-events");
+            document.WeatherEvents = pages.List<ReplayWeatherEvent>("weather-events");
+        }
         for (int i = 0; i < document.Actors.Count; i++)
         {
             int actorIndex = i;
             document.Actors[i].InitialStateReader = () => pages.Read<byte[]>($"actor/{actorIndex}/initial", 0);
             document.Actors[i].Samples = pages.List<DirectorReplayActorSample>($"actor/{i}/samples");
             document.Actors[i].States = pages.List<DirectorReplayActorState>($"actor/{i}/states");
+            if (containerVersion >= 3)
+            {
+                document.Actors[i].Positions = pages.List<DirectorReplayActorPosition>($"actor/{i}/positions");
+                document.Actors[i].PositionTimeAt = document.Actors[i].Samples.IndexedTime;
+            }
         }
-        for (int i = 0; i < document.WorldSnapshot.BlockEntities.Count; i++)
+        if (containerVersion >= 3 && h.BlockEntityGroups.Count > 0)
+        {
+            var pageByEntity = new int[document.WorldSnapshot.BlockEntities.Count];
+            var localByEntity = new int[document.WorldSnapshot.BlockEntities.Count];
+            Array.Fill(pageByEntity, -1);
+            for (int page = 0; page < h.BlockEntityGroups.Count; page++)
+            {
+                int[] indices = h.BlockEntityGroups[page];
+                for (int local = 0; local < indices.Length; local++)
+                {
+                    int entity = indices[local];
+                    if ((uint)entity >= (uint)pageByEntity.Length || pageByEntity[entity] >= 0)
+                        throw new InvalidDataException("Invalid block-entity page index.");
+                    pageByEntity[entity] = page;
+                    localByEntity[entity] = local;
+                }
+            }
+            for (int page = 0; page < h.BlockEntityGroups.Count; page++)
+                if (!h.Entries.ContainsKey($"worldbe/{page}")) throw new InvalidDataException("Missing block entity page.");
+            for (int i = 0; i < document.WorldSnapshot.BlockEntities.Count; i++)
+            {
+                if (pageByEntity[i] < 0) throw new InvalidDataException("Incomplete block-entity page index.");
+                int page = pageByEntity[i], local = localByEntity[i];
+                document.WorldSnapshot.BlockEntities[i].DataReader = () => pages.ReadBlockEntity(page, local);
+            }
+        }
+        else for (int i = 0; i < document.WorldSnapshot.BlockEntities.Count; i++)
         {
             int entityIndex = i;
             document.WorldSnapshot.BlockEntities[i].DataReader = () => pages.Read<byte[]>($"blockentity/{entityIndex}", 0);
@@ -156,30 +245,45 @@ public sealed class DirectorReplayPages
     {
         int size = header.PageSizes.GetValueOrDefault(key, PageSize);
         int count = header.Counts.GetValueOrDefault(key);
-        if (count == 0 || header.Entries[key + "/0"].Times is null) return new(count, index => Read<T>(key, index));
+        if (count < 0 || size <= 0) throw new InvalidDataException("Invalid replay list size.");
+        if (count == 0) return new(count, _ => throw new ArgumentOutOfRangeException());
+        if (!header.Entries.TryGetValue(key + "/0", out Page? first))
+            throw new InvalidDataException("Replay page is missing: " + key);
+        if (first.Times is null) return new(count, index => Read<T>(key, index));
         header.SegmentStarts.TryGetValue(key, out var starts);
         int PageOf(int index)
         {
             if (starts is null) return index / size;
-            int pos = starts.BinarySearch(index);
-            return pos >= 0 ? pos : ~pos - 1;
+            int low = 0, high = starts.Count;
+            while (low < high)
+            {
+                int middle = low + (high - low) / 2;
+                if (starts[middle] <= index) low = middle + 1;
+                else high = middle;
+            }
+            return low - 1;
         }
         // Timestamp arrays are small compared with poses/PCM/state payloads.
         // Searching and visibility queries must never decompress distant pages.
-        double[][] times = Enumerable.Range(0, starts?.Count ?? (count + size - 1) / size)
-            .Select(page => header.Entries[key + "/" + page].Times!).ToArray();
-        if (starts is not null)
+        var names = new string[starts?.Count ?? (count - 1) / size + 1];
+        double[][] times = new double[names.Length][];
+        int length = 0;
+        for (int i = 0; i < names.Length; i++)
         {
-            int length = 0;
-            for (int i = 0; i < starts.Count; i++)
-            {
-                if (starts[i] != length || times[i].Length == 0 || times[i].Length > size)
-                    throw new InvalidDataException("Invalid replay segment index.");
-                length = checked(length + times[i].Length);
-            }
-            if (length != count) throw new InvalidDataException("Incomplete replay segment index.");
+            names[i] = key + "/" + i;
+            if (!header.Entries.TryGetValue(names[i], out var page) || page.Times is not { Length: > 0 } stamps
+                || (starts is null ? i * size : starts[i]) != length || stamps.Length > size)
+                throw new InvalidDataException("Invalid replay segment index.");
+            times[i] = stamps;
+            length = checked(length + stamps.Length);
         }
+        if (length != count) throw new InvalidDataException("Incomplete replay segment index.");
         int Local(int index, int page) => index - (starts is null ? page * size : starts[page]);
+        double TimeAt(int index)
+        {
+            int page = PageOf(index);
+            return times[page][Local(index, page)];
+        }
         int Search(double time, bool inclusive)
         {
             int low = 0, high = count;
@@ -195,8 +299,19 @@ public sealed class DirectorReplayPages
         return new(count, index =>
         {
             int page = PageOf(index);
-            return ReadPageItem<T>(key, page, Local(index, page), times[page].Length);
-        }, Search);
+            int local = Local(index, page);
+            T[] values = GetPage<T>(names[page]);
+            if (PrefetchEnabled && local >= times[page].Length / 2 && page + 1 < names.Length)
+                Prefetch<T>(names[page + 1]);
+            return values[local];
+        }, Search, TimeAt);
+    }
+
+    private byte[] ReadBlockEntity(int page, int local)
+    {
+        byte[][] values = GetPage<byte[]>($"worldbe/{page}");
+        if ((uint)local >= (uint)values.Length) throw new InvalidDataException("Invalid block-entity payload offset.");
+        return values[local];
     }
 
     private static string Stamp(string path)
@@ -276,7 +391,55 @@ public sealed class DirectorReplayPages
             using var memory = new MemoryStream(compressed, 0, entry.Bytes, writable: false);
             using Stream stream = header.Generation != Guid.Empty ? new BrotliStream(memory, CompressionMode.Decompress)
                 : new GZipStream(memory, CompressionMode.Decompress);
-            values = header.Generation != Guid.Empty && typeof(T) == typeof(DirectorReplayActorSample)
+            if (header.ContainerVersion >= 3)
+            {
+                if (entry.Codec != entry.StreamType + "-brotli-v1" || header.StreamVersions.GetValueOrDefault(entry.StreamType) != 1)
+                    throw new NotSupportedException("Unsupported replay page codec: " + entry.Codec);
+                if (entry.UncompressedBytes is < 0 or > MaxPageBytes)
+                    throw new InvalidDataException("Invalid replay page uncompressed length.");
+                using var raw = new MemoryStream(checked((int)entry.UncompressedBytes));
+                raw.SetLength(entry.UncompressedBytes);
+                try { stream.ReadExactly(raw.GetBuffer().AsSpan(0, checked((int)raw.Length))); }
+                catch (EndOfStreamException e) { throw new InvalidDataException("Truncated replay page.", e); }
+                catch (InvalidOperationException e) { throw new InvalidDataException("Corrupt replay page compression.", e); }
+                if (stream.ReadByte() != -1 || !entry.HasChecksum
+                    || Crc32(raw.GetBuffer().AsSpan(0, checked((int)raw.Length))) != entry.Checksum)
+                    throw new InvalidDataException("Replay page length or checksum differs.");
+                raw.Position = 0;
+                if (typeof(T) == typeof(DirectorReplayActorPosition))
+                    values = (T[])(object)ReplayPositionColumns.Read(raw, entry.Times!.Length);
+                else if (typeof(T) == typeof(DirectorReplayActorState) && entry.StreamType == "actor-checkpoints")
+                    values = (T[])(object)ReplayCheckpointPage.ReadStates(raw, entry.Times!);
+                else if (typeof(T) == typeof(byte[]) && entry.StreamType == "actor-initial-state")
+                    values = (T[])(object)ReplayCheckpointPage.ReadInitial(raw, 1);
+                else if (typeof(T) == typeof(byte[]) && entry.StreamType == "world-block-entities")
+                {
+                    if (!entryName.StartsWith("worldbe/", StringComparison.Ordinal)
+                        || !int.TryParse(entryName.AsSpan(8), out int group)
+                        || (uint)group >= (uint)header.BlockEntityGroups.Count)
+                        throw new InvalidDataException("Unknown block entity page.");
+                    values = (T[])(object)ReplayWorldPages.Read(raw, header.BlockEntityGroups[group].Length);
+                }
+                else if (typeof(T) == typeof(DirectorReplayActorSample)
+                    && entry.StreamType == "actor-details")
+                {
+                    var details = ReplayDetailPage.Read(raw, entry.Times!);
+                    string positionKey = entryName.Replace("/samples/", "/positions/", StringComparison.Ordinal);
+                    DirectorReplayActorPosition[] positions = GetPage<DirectorReplayActorPosition>(positionKey);
+                    if (positions.Length != details.Length) throw new InvalidDataException("Replay position page count differs.");
+                    for (int i = 0; i < details.Length; i++)
+                    {
+                        details[i].X = positions[i].X; details[i].Y = positions[i].Y;
+                        details[i].Z = positions[i].Z; details[i].Dimension = positions[i].Dimension;
+                    }
+                    values = (T[])(object)details;
+                }
+                else values = JsonSerializer.Deserialize<T[]>(raw, Options)
+                    ?? throw new InvalidDataException("Empty replay page.");
+                if (entry.Times is { } times && values.Length != times.Length)
+                    throw new InvalidDataException("Page item count differs from its time index.");
+            }
+            else values = header.Generation != Guid.Empty && typeof(T) == typeof(DirectorReplayActorSample)
                 ? (T[])(object)(header.ContainerVersion >= 2
                     ? DirectorReplaySampleCodec.ReadCompact(stream, entry.Times!)
                     : DirectorReplaySampleCodec.Read(stream, entry.Times!))
@@ -304,12 +467,22 @@ public sealed class DirectorReplayPages
     }
 
     public static void Write(string sourcePath, DirectorReplayDocument document, string companionStamp = "", CancellationToken token = default,
-        CompressionLevel compression = CompressionLevel.Fastest)
+        CompressionLevel compression = CompressionLevel.Fastest, bool overwrite = true)
     {
         bool primary = IsPrimary(sourcePath);
         string path = primary ? sourcePath : sourcePath + Suffix, temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         var source = new FileInfo(sourcePath);
+        int primaryVersion = primary ? document.UseV3Pages ? 3 : 2 : 1;
         Header h = primary ? new() : new() { SourceBytes = source.Length, SourceTicks = source.LastWriteTimeUtc.Ticks, CompanionStamp = companionStamp };
+        h.ContainerVersion = primaryVersion;
+        h.FooterVersion = primaryVersion >= 3 ? 3 : 1;
+        bool v3 = primaryVersion >= 3;
+        if (v3)
+        {
+            h.Capabilities = (ulong)(Feature.PositionColumns | Feature.BinaryCheckpoints | Feature.ChunkEntities
+                | Feature.ActorEvents | Feature.PageChecksums);
+            if (document.WeatherEvents.Count > 0) h.Capabilities |= (ulong)Feature.Weather;
+        }
         if (document.ServerReplay is { Materialized: true } link)
         {
             string? manifest = DirectorServerReplayCompanion.FindManifest(Path.GetDirectoryName(Path.GetFullPath(sourcePath))!, link);
@@ -336,18 +509,61 @@ public sealed class DirectorReplayPages
             {
                 using var binary = new BinaryWriter(file, System.Text.Encoding.UTF8, true);
                 binary.Write(primary ? PrimaryMagic : Magic); binary.Write(0L);
-                if (primary) { binary.Write(PrimaryVersion); binary.Write(Guid.NewGuid().ToByteArray()); }
+                if (primary) { binary.Write(primaryVersion); binary.Write(Guid.NewGuid().ToByteArray()); }
+                if (v3)
+                {
+                    byte[] metadata = JsonSerializer.SerializeToUtf8Bytes(new Preamble(1, document.RecordedGameVersion,
+                        document.NativePayloadVersion, document.SampleRate, document.CaptureSettings,
+                        document.CaptureSettings?.SourceClock ?? "legacy-relative-seconds", h.Capabilities), Options);
+                    if (metadata.Length > MaxPreambleBytes) throw new InvalidDataException("Replay metadata is too large.");
+                    binary.Write(metadata.Length);
+                    binary.Write(metadata);
+                }
                 int equipmentSlots = 0, backpackSlots = 0;
+                void WriteV3Page(string key, string streamType, int trackId, double[]? times, long decodedBytes, MemoryStream raw)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (raw.Length > MaxPageBytes) throw new InvalidDataException("Replay page exceeds the size limit.");
+                    h.StreamVersions.TryAdd(streamType, 1);
+                    long offset = file.Position;
+                    uint checksum = Crc32(raw.GetBuffer().AsSpan(0, checked((int)raw.Length)));
+                    using (var output = new BrotliStream(file, compression, leaveOpen: true))
+                        output.Write(raw.GetBuffer().AsSpan(0, checked((int)raw.Length)));
+                    h.Entries[key] = new Page
+                    {
+                        Offset = offset,
+                        Bytes = checked((int)(file.Position - offset)),
+                        DecodedBytes = Math.Max(1, decodedBytes),
+                        Times = streamType == "actor-position" ? null : times,
+                        TimeTicks = times?.Select(ToTimeTicks).ToArray(),
+                        StreamType = streamType,
+                        TrackId = trackId,
+                        StartSeconds = times is { Length: > 0 } ? times[0] : 0,
+                        EndSeconds = times is { Length: > 0 } ? times[^1] : 0,
+                        Codec = streamType + "-brotli-v1",
+                        UncompressedBytes = raw.Length,
+                        Checksum = checksum,
+                        HasChecksum = true
+                    };
+                }
                 void WriteList<T>(string key, IReadOnlyList<T> items)
                 {
                     h.Counts[key] = items.Count;
                     bool delta = primary && typeof(T) == typeof(DirectorReplayActorSample);
+                    bool splitPositions = v3 && typeof(T) == typeof(DirectorReplayActorSample);
                     bool stateSegments = primary && typeof(T) == typeof(DirectorReplayActorState);
                     int size = delta ? 64 : typeof(T) == typeof(DirectorReplayActorSample) ? 16
                         : stateSegments ? StatePageSize : typeof(T) == typeof(DirectorReplayActorState) ? 8
                         : typeof(T) == typeof(DirectorReplayVoiceFrame) ? 16 : PageSize;
                     h.PageSizes[key] = size;
                     if (delta || stateSegments) h.SegmentStarts[key] = new();
+                    if (splitPositions)
+                    {
+                        string positionKey = key.Replace("/samples", "/positions", StringComparison.Ordinal);
+                        h.Counts[positionKey] = items.Count;
+                        h.PageSizes[positionKey] = size;
+                        h.SegmentStarts[positionKey] = new();
+                    }
                     for (int i = 0, segment = 0; i < items.Count; segment++)
                     {
                         token.ThrowIfCancellationRequested();
@@ -383,6 +599,42 @@ public sealed class DirectorReplayPages
                                 equipmentSlots = Math.Max(equipmentSlots, pose.EquipmentItems.Count);
                                 backpackSlots = Math.Max(backpackSlots, pose.BackpackItems.Count);
                             }
+                        if (splitPositions && page is DirectorReplayActorSample[] splitPoses)
+                        {
+                            double[] times = splitPoses.Select(static pose => pose.TimeSeconds).ToArray();
+                            using var details = new MemoryStream();
+                            long detailBytes = ReplayDetailPage.Write(details, splitPoses);
+                            WriteV3Page(key + "/" + segment, "actor-details", ActorIndex(key), times, detailBytes, details);
+                            using var positions = new MemoryStream();
+                            ReplayPositionColumns.Write(positions, splitPoses);
+                            string positionKey = key.Replace("/samples", "/positions", StringComparison.Ordinal);
+                            h.SegmentStarts[positionKey].Add(i);
+                            WriteV3Page(positionKey + "/" + segment, "actor-position", ActorIndex(key),
+                                times, checked((long)splitPoses.Length * 32), positions);
+                            i += length;
+                            continue;
+                        }
+                        if (v3)
+                        {
+                            using var raw = new MemoryStream();
+                            long expanded;
+                            if (page is DirectorReplayActorState[] states)
+                                expanded = ReplayCheckpointPage.Write(raw, states);
+                            else if (page is byte[][] initial)
+                                expanded = ReplayCheckpointPage.Write(raw, initial);
+                            else
+                            {
+                                JsonSerializer.Serialize(raw, page, Options);
+                                expanded = raw.Length;
+                            }
+                            double[]? times = Timestamp(page[0]) is null
+                                ? null
+                                : page.Select(item => Timestamp(item)!.Value).ToArray();
+                            WriteV3Page(key + "/" + segment, StreamType(key), ActorIndex(key), times,
+                                expanded, raw);
+                            i += length;
+                            continue;
+                        }
                         long offset = file.Position;
                         long decodedBytes;
                         using (Stream output = primary ? new BrotliStream(file, compression, true) : new GZipStream(file, compression, true))
@@ -407,20 +659,49 @@ public sealed class DirectorReplayPages
                 }
                 WriteList("blocks", document.BlockEvents); WriteList("particles", document.ParticleEvents);
                 WriteList("sounds", document.SoundEvents); WriteList("voice", document.VoiceFrames); WriteList("clock", document.ClockSamples);
+                if (v3)
+                {
+                    WriteList("actor-events", ReplayRecordingSession.CreateActorEvents(document, token));
+                    WriteList("weather-events", document.WeatherEvents);
+                }
                 h.Blocks = document.BlockEvents.Select((b, i) => (b, i)).GroupBy(x => (x.b.X, x.b.Y, x.b.Z, x.b.Dimension))
                     .Select(g => new BlockIndex { X = g.Key.X, Y = g.Key.Y, Z = g.Key.Z, Dimension = g.Key.Dimension, Indices = g.Select(x => x.i).ToArray() }).ToList();
                 for (int i = 0; i < document.Actors.Count; i++)
                 {
                     var actor = document.Actors[i];
+                    if (v3) h.ActorIndex.Add(actor.ActorKey, i);
                     equipmentSlots = backpackSlots = 0;
                     WriteList<byte[]>($"actor/{i}/initial", new[] { actor.InitialState });
                     WriteList($"actor/{i}/samples", actor.Samples); WriteList($"actor/{i}/states", actor.States);
                     h.Document.Actors.Add(new() { ActorKey = actor.ActorKey, EntityId = actor.EntityId, PlayerUid = actor.PlayerUid,
                         ForceGhost = actor.ForceGhost, EntityCode = actor.EntityCode, DisplayName = actor.DisplayName,
-                        EquipmentSlotCapacity = equipmentSlots, BackpackSlotCapacity = backpackSlots,
+                        EquipmentSlotCapacity = Math.Max(equipmentSlots, actor.EquipmentSlotCapacity),
+                        BackpackSlotCapacity = Math.Max(backpackSlots, actor.BackpackSlotCapacity),
                         ReplayEntityId = actor.ReplayEntityId, SimulationRange = actor.SimulationRange, Lifetimes = actor.Lifetimes });
                 }
-                for (int i = 0; i < document.WorldSnapshot.BlockEntities.Count; i++)
+                if (v3)
+                {
+                    for (int i = 0; i < document.WorldSnapshot.BlockEntities.Count; i++)
+                    {
+                        var entity = document.WorldSnapshot.BlockEntities[i];
+                        h.Document.WorldSnapshot.BlockEntities.Add(new()
+                        {
+                            X = entity.X, Y = entity.Y, Z = entity.Z,
+                            Dimension = entity.Dimension, ClassName = entity.ClassName
+                        });
+                    }
+                    int page = 0;
+                    foreach (ReplayWorldGroup group in ReplayWorldPages.Group(document.WorldSnapshot))
+                    {
+                        using var raw = new MemoryStream();
+                        ReplayWorldPages.Write(raw, document.WorldSnapshot, group.Indices);
+                        WriteV3Page($"worldbe/{page}", "world-block-entities", -1, null,
+                            raw.Length + (long)group.Indices.Length * IntPtr.Size, raw);
+                        h.BlockEntityGroups.Add(group.Indices);
+                        page++;
+                    }
+                }
+                else for (int i = 0; i < document.WorldSnapshot.BlockEntities.Count; i++)
                 {
                     var entity = document.WorldSnapshot.BlockEntities[i];
                     WriteList<byte[]>($"blockentity/{i}", new[] { entity.Data });
@@ -433,14 +714,63 @@ public sealed class DirectorReplayPages
                     h.Document.WorldSnapshot.Chunks.Add(new() { ChunkX = chunk.ChunkX, ChunkY = chunk.ChunkY, ChunkZ = chunk.ChunkZ,
                         ChunkHash = chunk.ChunkHash, ChunkVersion = chunk.ChunkVersion, CapturedAtSeconds = chunk.CapturedAtSeconds });
                 }
+                if (v3) h.Chunks = BuildChunkIndex(h);
                 long headerOffset = file.Position;
                 using (Stream output = primary ? new BrotliStream(file, compression, true) : new GZipStream(file, compression, true))
                     JsonSerializer.Serialize(output, h, Options);
                 file.Position = 4; binary.Write(headerOffset); binary.Flush(); file.Flush(true);
             }
-            token.ThrowIfCancellationRequested(); File.Move(temp, path, true);
+            token.ThrowIfCancellationRequested(); File.Move(temp, path, overwrite);
         }
         finally { File.Delete(temp); }
+    }
+
+    private static int ActorIndex(string key)
+    {
+        if (!key.StartsWith("actor/", StringComparison.Ordinal)) return -1;
+        int end = key.IndexOf('/', 6);
+        return end > 6 && int.TryParse(key.AsSpan(6, end - 6), out int index) ? index : -1;
+    }
+
+    private static long ToTimeTicks(double seconds)
+    {
+        if (!double.IsFinite(seconds) || seconds < 0d)
+            throw new InvalidDataException("Invalid replay page timestamp.");
+        return checked((long)Math.Round(seconds * TimeSpan.TicksPerSecond));
+    }
+
+    private static string StreamType(string key)
+    {
+        if (key.StartsWith("actor/", StringComparison.Ordinal))
+        {
+            if (key.Contains("/samples", StringComparison.Ordinal)) return "actor-samples-json";
+            if (key.Contains("/states", StringComparison.Ordinal)) return "actor-checkpoints";
+            if (key.Contains("/initial", StringComparison.Ordinal)) return "actor-initial-state";
+        }
+        if (key.StartsWith("chunk/", StringComparison.Ordinal)) return "world-solid-fluid-rle";
+        return key.Split('/')[0] + "-json";
+    }
+
+    private static readonly uint[] CrcTable = CreateCrcTable();
+
+    private static uint[] CreateCrcTable()
+    {
+        uint[] table = new uint[256];
+        for (uint value = 0; value < table.Length; value++)
+        {
+            uint crc = value;
+            for (int bit = 0; bit < 8; bit++)
+                crc = (crc >> 1) ^ (0xEDB88320u & (uint)-(int)(crc & 1));
+            table[value] = crc;
+        }
+        return table;
+    }
+
+    private static uint Crc32(ReadOnlySpan<byte> bytes)
+    {
+        uint crc = uint.MaxValue;
+        foreach (byte value in bytes) crc = (crc >> 8) ^ CrcTable[(byte)(crc ^ value)];
+        return ~crc;
     }
 
     private static double? Timestamp<T>(T item) => item switch
@@ -448,6 +778,9 @@ public sealed class DirectorReplayPages
         DirectorReplayActorSample sample => sample.TimeSeconds, DirectorReplayActorState state => state.TimeSeconds,
         DirectorReplayClockSample clock => clock.TimeSeconds, DirectorReplayBlockEvent block => block.TimeSeconds,
         DirectorReplayParticleEvent particle => particle.TimeSeconds, DirectorReplaySoundEvent sound => sound.TimeSeconds,
-        DirectorReplayVoiceFrame voice => voice.TimeSeconds, _ => null
+        DirectorReplayVoiceFrame voice => voice.TimeSeconds,
+        ReplayActorEvent actorEvent => actorEvent.TimeSeconds,
+        ReplayWeatherEvent weatherEvent => weatherEvent.TimeSeconds,
+        _ => null
     };
 }

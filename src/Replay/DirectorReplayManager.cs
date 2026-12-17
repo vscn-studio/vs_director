@@ -125,6 +125,9 @@ internal sealed partial class DirectorReplayManager : IDisposable
     private ObsReplayExportSession? obsExport;
     private DirectorReplayStore? store;
     private DirectorReplayDocument? recording;
+    private ReplayRecordingSession? recordingSession;
+    private readonly Dictionary<DirectorReplayActorTrack, DirectorReplayActorSample> recordingLatestSamples =
+        new(ReferenceEqualityComparer.Instance);
     private Dictionary<string, DirectorReplayActorTrack>? recordingActors;
     private readonly Dictionary<long, RecordingActorBinding> recordingEntityActors = new();
     private readonly Dictionary<string, string> recordingReusableActorTypes = new(StringComparer.Ordinal);
@@ -1926,6 +1929,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
         string name = string.IsNullOrWhiteSpace(requestedName) ? "Replay" : requestedName.Trim();
         DirectorReplayDocument document = new()
         {
+            UseV3Pages = true,
             Id = Guid.NewGuid(),
             Name = name,
             WorldId = capi.World.SavegameIdentifier ?? string.Empty,
@@ -1992,13 +1996,25 @@ internal sealed partial class DirectorReplayManager : IDisposable
         recordingAccumulator = 0d;
         entityStateAccumulator = 0d;
         recordingPaused = false;
-        captureClock.Reset(game.InWorldEllapsedMs);
+        long captureStart = game.InWorldEllapsedMs;
+        captureClock.Reset(captureStart);
+        document.CaptureSettings = new ReplayCaptureSettings(
+            document.SampleRate,
+            config.ReplayEntityStateRate,
+            CaptureMaxActors,
+            CaptureWorld,
+            Math.Clamp(config.ReplaySnapshotRadiusChunks, 0, 16),
+            config.ReplayCaptureParticles,
+            config.ReplayCaptureSounds,
+            captureStart);
         serverMotionCaptures.Clear();
         lock (particleCaptureSync)
         {
             capturedParticles.Clear();
             recording = document;
         }
+        recordingSession = new ReplayRecordingSession(document);
+        recordingLatestSamples.Clear();
         CaptureAlreadyPlayingLoadedSounds();
         pendingEntityStateCaptures.Clear();
         pendingBlockEntityCapture = null;
@@ -2074,7 +2090,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
                     SynchronizeCaptureClock();
                     ProcessPausedBlockResync(int.MaxValue);
                     FlushPendingBlockChanges();
-                    CaptureFrame(recordingElapsedSeconds);
+                    CaptureInventoryBoundaryFrame(recordingElapsedSeconds);
                     CaptureFullEntityStates(recordingElapsedSeconds);
                     CaptureBlockEntityChanges();
                 }
@@ -2186,7 +2202,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
                 SynchronizeCaptureClock();
                 ProcessPausedBlockResync(int.MaxValue);
                 FlushPendingBlockChanges();
-                CaptureFrame(recordingElapsedSeconds);
+                CaptureInventoryBoundaryFrame(recordingElapsedSeconds);
                 CaptureFullEntityStates(recordingElapsedSeconds);
                 CaptureBlockEntityChanges();
             }
@@ -2201,11 +2217,16 @@ internal sealed partial class DirectorReplayManager : IDisposable
                     }
                     capi.Logger.Notification("VS Director: recording recovered {0} intermediate motion samples from native server updates.", recordingRecoveredMotionSamples);
                     active.DurationSeconds = recordingElapsedSeconds;
+                    ReplayRecordingSession? frozenSession = recordingSession;
+                    frozenSession?.Freeze();
                     pendingSave = new PendingReplaySave(
                         active,
                         activeStore,
                         config.ReplayCompression,
-                        wasPaused);
+                        wasPaused,
+                        frozenSession);
+                    recordingSession = null;
+                    recordingLatestSamples.Clear();
                     ClearRecordingState();
                 }
             }
@@ -2232,7 +2253,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
             SynchronizeCaptureClock();
             ProcessPausedBlockResync(int.MaxValue);
             FlushPendingBlockChanges();
-            CaptureFrame(recordingElapsedSeconds);
+            CaptureInventoryBoundaryFrame(recordingElapsedSeconds);
             CaptureFullEntityStates(recordingElapsedSeconds);
             CaptureBlockEntityChanges();
             pendingEntityStateCaptures.Clear();
@@ -2254,7 +2275,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
                 pausedBlockChanges.Clear();
             }
             QueueBlockEntityCapture();
-            CaptureFrame(recordingElapsedSeconds);
+            CaptureInventoryBoundaryFrame(recordingElapsedSeconds);
             CaptureFullEntityStates(recordingElapsedSeconds);
         }
 
@@ -5889,6 +5910,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
         }
 
         (recordingVisibleActors, recordingNextVisibleActors) = (recordingNextVisibleActors, recordingVisibleActors);
+        PruneInventoryCaptures(timeSeconds);
         active.DurationSeconds = timeSeconds;
     }
 
@@ -5985,6 +6007,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
             return;
         }
 
+        CaptureWeather(active, timeSeconds);
         double visualTotalHours = capi.World.Calendar.TotalHours
             + capi.World.Calendar.Timelapse * capi.World.Calendar.HoursPerDay;
         DirectorReplayClockSample sample = new()
@@ -6205,6 +6228,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
             recordingEntityActors[entity.EntityId] = new RecordingActorBinding(actorKey, entity);
         }
         active.Actors.Add(track);
+        recordingSession?.Register(track);
         recordingVisibleActors.Add(actorKey);
         return track;
     }
@@ -6569,6 +6593,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
     private void OnEntityDespawn(Entity entity, EntityDespawnData reason)
     {
+        ReleaseInventoryCapture(entity);
         _ = reason;
         suppressedLiveEntities.Remove(entity);
         renderedCapturePoses.Remove(entity.EntityId);
@@ -6607,7 +6632,8 @@ internal sealed partial class DirectorReplayManager : IDisposable
         {
             int recoveryBudget = 64;
             long recoveryTicks = Stopwatch.Frequency / 500;
-            CaptureActorFrame(entity, track, captureTime, ref recoveryBudget, ref recoveryTicks);
+            try { CaptureActorFrame(entity, track, captureTime, ref recoveryBudget, ref recoveryTicks); }
+            finally { ReleaseInventoryCapture(entity); }
         }
         serverMotionCaptures.Remove(entity.EntityId);
         if (track.Lifetimes.Count > 0)
@@ -7418,15 +7444,10 @@ internal sealed partial class DirectorReplayManager : IDisposable
             ServerHandUse = (int)(player?.ServerControls.HandUse ?? EnumHandInteract.None),
             WalkYaw = player?.WalkYaw ?? 0f,
             WalkPitch = player?.WalkPitch ?? 0f,
-            RightHandItem = SerializeCaptureItem(player?.RightHandItemSlot?.Itemstack, previous?.RightHandItem),
-            LeftHandItem = SerializeCaptureItem(player?.LeftHandItemSlot?.Itemstack, previous?.LeftHandItem),
-            EquipmentItems = SerializeCaptureInventory(
-                player?.Player?.InventoryManager.GetOwnInventory("character"), previous?.EquipmentItems),
-            BackpackItems = SerializeCaptureInventory(
-                player?.Player?.InventoryManager.GetOwnInventory("backpack"), previous?.BackpackItems),
             Animations = animations,
             AnimationStates = animationStates
         };
+        CapturePlayerInventory(player, sample, previous);
         CaptureItemRenderState(entity, sample);
         return sample;
     }
@@ -11106,6 +11127,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
         {
             active.Store.Dispose();
         }
+        active.DisposeCaptureSession();
 
         RecordingSaveCompleted?.Invoke(info, string.Empty);
         PlaybackStateChanged?.Invoke();
@@ -11140,7 +11162,9 @@ internal sealed partial class DirectorReplayManager : IDisposable
         IProgress<double>? progress,
         CancellationToken cancellationToken)
     {
-        return await DirectorReplayIO.LoadPagedAsync(path, progress, cancellationToken).ConfigureAwait(false);
+        DirectorReplaySource source = await DirectorReplaySource.OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        progress?.Report(1d);
+        return source.EditingDocument;
     }
 
     private void BeginPlaybackLoad(PendingReplayLoad loading)
@@ -11502,6 +11526,11 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
     private void ClearRecordingState()
     {
+        ClearInventoryCaptures();
+        ReplayRecordingSession? abandonedCapture = recordingSession;
+        recordingSession = null;
+        abandonedCapture?.Dispose();
+        recordingLatestSamples.Clear();
         recording = null;
         recordingActors = null;
         recordingEntityActors.Clear();
@@ -11568,11 +11597,16 @@ internal sealed partial class DirectorReplayManager : IDisposable
             if (completion is null || completion.IsCompleted)
             {
                 abandonedSave.Store.Dispose();
+                abandonedSave.DisposeCaptureSession();
             }
             else
             {
                 _ = completion.ContinueWith(
-                    _ => abandonedSave.Store.Dispose(),
+                    _ =>
+                    {
+                        abandonedSave.Store.Dispose();
+                        abandonedSave.DisposeCaptureSession();
+                    },
                     CancellationToken.None,
                     TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
@@ -11589,12 +11623,14 @@ internal sealed partial class DirectorReplayManager : IDisposable
             DirectorReplayDocument document,
             DirectorReplayStore store,
             DirectorReplayCompressionProfile compression,
-            bool wasPaused)
+            bool wasPaused,
+            ReplayRecordingSession? captureSession)
         {
             Document = document;
             Store = store;
             Compression = compression;
             WasPaused = wasPaused;
+            CaptureSession = captureSession;
             Operation = new DirectorRetryableAsyncSave<string>(
                 () => Store.SaveAsync(Document, Compression));
         }
@@ -11606,6 +11642,16 @@ internal sealed partial class DirectorReplayManager : IDisposable
         public DirectorReplayCompressionProfile Compression { get; }
 
         public bool WasPaused { get; }
+
+        public ReplayRecordingSession? CaptureSession { get; }
+
+        private int captureSessionDisposed;
+
+        public void DisposeCaptureSession()
+        {
+            if (Interlocked.Exchange(ref captureSessionDisposed, 1) == 0)
+                CaptureSession?.Dispose();
+        }
 
         public DirectorRetryableAsyncSave<string> Operation { get; }
 

@@ -12,6 +12,8 @@ internal static class ReplayPagingChecks
         try
         {
             CheckPrimary(folder);
+            CheckV3Export(folder);
+            CheckPrimaryV3(folder);
             CheckLegacyPrimaryV1(folder);
             CheckNativeStatePages(folder);
             string path = Path.Combine(folder, "long.vsdreplay.gz");
@@ -310,6 +312,156 @@ internal static class ReplayPagingChecks
         using (var file = File.OpenWrite(path)) { file.Position = 12; file.WriteByte(99); }
         try { DirectorReplayIO.LoadPagedAsync(path).GetAwaiter().GetResult(); throw new Exception("Future container accepted."); }
         catch (NotSupportedException) { }
+    }
+
+    private static void CheckPrimaryV3(string folder)
+    {
+        string path = Path.Combine(folder, "indexed-v3.vsdreplay");
+        var doc = new DirectorReplayDocument
+        {
+            UseV3Pages = true,
+            CaptureSettings = new ReplayCaptureSettings(30, 2, 256, true, 4, true, true, 1234),
+            DurationSeconds = 70
+        };
+        var actor = new DirectorReplayActorTrack { ActorKey = "columnar", EntityCode = "game:player", PlayerUid = "test" };
+        for (int i = 0; i < 70; i++)
+        {
+            actor.Samples.Add(new()
+            {
+                TimeSeconds = i / 30d,
+                X = i * 0.123456789012345d,
+                Y = i - .125d,
+                Z = -i * Math.PI,
+                Dimension = i < 60 ? -2 : 4,
+                Yaw = i / 100f,
+                RightHandItem = i < 35 ? [1, 2, 3] : [],
+                EquipmentItems = i < 35 ? [[7, 8], []] : [],
+                AnimationStates = [new() { Code = "walk", StateCode = "locomotion", Progress = i / 70f,
+                    ElementWeights = new() { ["head"] = .5f }, RecordedFrame = i }]
+            });
+        }
+        actor.States.Add(new() { TimeSeconds = 1, Data = [0, 1, 2, 3, 255] });
+        doc.Actors.Add(actor);
+        doc.WorldSnapshot.BlockEntities.Add(new() { X = 1, Y = 2, Z = 3, ClassName = "game:one", Data = [1, 2] });
+        doc.WorldSnapshot.BlockEntities.Add(new() { X = 2, Y = 3, Z = 4, ClassName = "mod:orphan", Dimension = -3, Data = [8, 9, 10] });
+        doc.BlockEvents.Add(new() { TimeSeconds = 2, X = 1, Y = 2, Z = 3, SolidBlockId = 9, BlockEntityCaptured = true, BlockEntityData = [4] });
+        doc.WeatherEvents.Add(new() { TimeSeconds = 2, Dimension = 0, ChunkX = 3, ChunkZ = -4, Rainfall = .75f });
+        var expected = DirectorReplayMath.Normalize(doc);
+        DirectorReplayIO.Save(path, doc);
+
+        using (var file = File.OpenRead(path))
+        using (var reader = new BinaryReader(file))
+        {
+            Require(reader.ReadUInt32() == 0x52445356u, "V3 indexed container signature differs.");
+            _ = reader.ReadInt64();
+        Require(reader.ReadInt32() == 3, "New recording did not use primary container v3.");
+        }
+
+        var loaded = DirectorReplayPages.TryOpen(path) ?? throw new Exception("V3 indexed recording could not be opened.");
+        loaded.Pages!.PrefetchEnabled = false;
+        Require(loaded.UseV3Pages && loaded.Pages.PagesRead == 0, "V3 open eagerly decoded page payloads.");
+        Require(loaded.CaptureSettings?.StopwatchStartMilliseconds == 1234
+            && loaded.Pages.ContainerVersion == 3, "Capture-quality/source-clock metadata was lost.");
+        object pageHeader = typeof(DirectorReplayPages).GetField("header",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(loaded.Pages)!;
+        var pageEntries = (System.Collections.IDictionary)pageHeader.GetType().GetProperty("Entries")!.GetValue(pageHeader)!;
+        object samplePage = pageEntries["actor/0/samples/0"]!;
+        object positionPage = pageEntries["actor/0/positions/0"]!;
+        var timeTicks = (long[])samplePage.GetType().GetProperty("TimeTicks")!.GetValue(samplePage)!;
+        var positionTicks = (long[])positionPage.GetType().GetProperty("TimeTicks")!.GetValue(positionPage)!;
+        Require(timeTicks.SequenceEqual(positionTicks)
+            && timeTicks[1] == (long)Math.Round(expected.Actors[0].Samples[1].TimeSeconds * TimeSpan.TicksPerSecond),
+            "V3 actor and position pages did not share integer relative-time indices.");
+        var track = loaded.Actors.Single();
+        DirectorReplayMath.TrySamplePosition(track, 1.234, out var actualPosition);
+        Require(loaded.Pages.PagesRead == 1, "Position-only seek loaded actor detail or state pages.");
+        Require(DirectorReplayMath.TrySamplePosition(expected.Actors[0], 1.234, out var expectedPosition)
+            && BitConverter.DoubleToInt64Bits(actualPosition.X) == BitConverter.DoubleToInt64Bits(expectedPosition.X)
+            && BitConverter.DoubleToInt64Bits(actualPosition.Y) == BitConverter.DoubleToInt64Bits(expectedPosition.Y)
+            && BitConverter.DoubleToInt64Bits(actualPosition.Z) == BitConverter.DoubleToInt64Bits(expectedPosition.Z)
+            && actualPosition.Dimension == expectedPosition.Dimension, "V3 position interpolation changed precision.");
+        var sample = track.Samples[52];
+        Require(loaded.Pages.PagesRead == 2, "Reading an actor detail page decoded unrelated streams.");
+        Require(sample.TimeSeconds == expected.Actors[0].Samples[52].TimeSeconds
+            && sample.X == expected.Actors[0].Samples[52].X
+            && sample.AnimationStates[0].RecordedFrame == 52
+            && sample.RightHandItem.SequenceEqual(expected.Actors[0].Samples[52].RightHandItem)
+            && sample.EquipmentItems.Count == 0 && track.Samples[34].EquipmentItems[0].SequenceEqual(new byte[] { 7, 8 })
+            && track.Samples[35].RightHandItem.Length == 0, "V3 detail page did not restore omitted position/item columns.");
+        Require(loaded.Actors[0].States[0].Data.SequenceEqual(new byte[] { 0, 1, 2, 3, 255 }), "V3 opaque checkpoint did not round trip.");
+        Require(loaded.WorldSnapshot.BlockEntities.Count == 2
+            && loaded.WorldSnapshot.BlockEntities[1].Data.SequenceEqual(new byte[] { 1, 2 })
+            && loaded.WorldSnapshot.BlockEntities[0].Dimension == -3
+            && loaded.WorldSnapshot.BlockEntities[0].Data.SequenceEqual(new byte[] { 8, 9, 10 }), "V3 chunk-grouped block-entity payload offsets differ.");
+        Require(loaded.WeatherEvents.Count == 1 && loaded.WeatherEvents[0].WindSpeed == 0,
+            "V3 weather event stream failed to round trip.");
+
+        // Corrupt one actor-detail payload and require the per-page checksum to reject it.
+        object header = typeof(DirectorReplayPages).GetField("header", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(loaded.Pages)!;
+        var entries = (System.Collections.IDictionary)header.GetType().GetProperty("Entries")!.GetValue(header)!;
+        var page = entries["actor/0/samples/0"]!;
+        long offset = (long)page.GetType().GetProperty("Offset")!.GetValue(page)!;
+        using (var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
+        {
+            file.Position = offset;
+            int value = file.ReadByte();
+            file.Position = offset;
+            file.WriteByte((byte)(value ^ 0x40));
+        }
+        var corrupt = DirectorReplayPages.TryOpen(path)!;
+        try { _ = corrupt.Actors[0].Samples[0]; throw new Exception("V3 page checksum accepted corrupted compressed bytes."); }
+        catch (InvalidDataException) { }
+    }
+
+    private static void CheckV3Export(string folder)
+    {
+        string source = Path.Combine(folder, "export-source.vsdreplay");
+        string target = Path.Combine(folder, "export-copy.vsdreplay");
+        var document = new DirectorReplayDocument { RecordedGameVersion = "1.22.7", DurationSeconds = 1 };
+        var actor = new DirectorReplayActorTrack { ActorKey = "export", InitialState = [0, 1, 2] };
+        actor.Samples.Add(new() { TimeSeconds = 0, X = 1, Y = 2, Z = 3 });
+        actor.Samples.Add(new() { TimeSeconds = 1, X = 4, Y = 5, Z = 6 });
+        actor.States.Add(new() { TimeSeconds = .5, Data = [9, 8, 7] });
+        document.Actors.Add(actor);
+        document.WorldSnapshot.BlockEntities.Add(new() { X = -33, Y = 3, Z = 37, Dimension = -4,
+            ClassName = "mod:machine", Data = [1, 0, 2, 255] });
+        DirectorReplayIO.Save(source, document);
+        byte[] original = System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(source));
+        DirectorReplaySource readOnly = DirectorReplaySource.OpenAsync(source).GetAwaiter().GetResult();
+        Require(readOnly.IsLegacyContainer && readOnly.ContainerVersion == 2
+            && readOnly.ActorCount == 1 && readOnly.ReadActorIdentity(0).ActorKey == "export"
+            && readOnly.TrySamplePosition(0, .25, out var sourcePosition)
+            && sourcePosition.X == 1.75, "Legacy read-only replay adapter did not preserve indexed seeks.");
+        DirectorReplayIO.ExportV3Async(source, target).GetAwaiter().GetResult();
+        Require(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(source)).AsSpan().SequenceEqual(original),
+            "Explicit V3 export modified its source.");
+        var copied = DirectorReplaySource.OpenAsync(target).GetAwaiter().GetResult();
+        bool idMatch = copied.ReplayId == readOnly.ReplayId;
+        bool initialMatch = copied.EditingDocument.Actors[0].InitialState.SequenceEqual(actor.InitialState);
+        bool stateTimeMatch = copied.EditingDocument.Actors[0].States[0].TimeSeconds == actor.States[0].TimeSeconds;
+        bool stateDataMatch = copied.EditingDocument.Actors[0].States[0].Data.SequenceEqual(actor.States[0].Data);
+        bool worldMatch = copied.EditingDocument.WorldSnapshot.BlockEntities[0].Data.SequenceEqual(new byte[] { 1, 0, 2, 255 });
+        Require(!copied.IsLegacyContainer && copied.ContainerVersion == 3 && copied.ReplayId == readOnly.ReplayId
+            && copied.EditingDocument.Actors[0].InitialState.SequenceEqual(actor.InitialState)
+            && copied.EditingDocument.Actors[0].States[0].TimeSeconds == actor.States[0].TimeSeconds
+            && copied.EditingDocument.Actors[0].States[0].Data.SequenceEqual(actor.States[0].Data)
+            && copied.EditingDocument.WorldSnapshot.BlockEntities[0].Data.SequenceEqual(new byte[] { 1, 0, 2, 255 }),
+            $"Explicit V3 export dropped opaque data. id={idMatch}, initial={initialMatch}, stateTime={stateTimeMatch}, state={stateDataMatch}, world={worldMatch}.");
+        string resavedPath = Path.Combine(folder, "export-resaved.vsdreplay");
+        DirectorReplayIO.Save(resavedPath, copied.EditingDocument);
+        var resaved = DirectorReplaySource.OpenAsync(resavedPath).GetAwaiter().GetResult();
+        Require(resaved.ContainerVersion == 3
+            && resaved.TrySamplePosition(0, .75, out var position) && position.X == 3.25
+            && resaved.EditingDocument.Actors[0].States[0].Data.SequenceEqual(actor.States[0].Data)
+            && resaved.EditingDocument.WorldSnapshot.BlockEntities[0].Data.SequenceEqual(new byte[] { 1, 0, 2, 255 }),
+            "V3 read/edit/save/reopen changed replay data.");
+        try { DirectorReplayIO.ExportV3Async(source, target).GetAwaiter().GetResult(); throw new Exception("Export overwrote an existing destination."); }
+        catch (IOException) { }
+        try { DirectorReplayIO.ExportV3Async(source, source).GetAwaiter().GetResult(); throw new Exception("Export overwrote its source."); }
+        catch (ArgumentException) { }
+        Console.WriteLine("PASS read-only V1/V2 replay source and explicit non-destructive V3 export");
     }
     private static void Require(bool value, string message) { if (!value) throw new Exception(message); }
 }

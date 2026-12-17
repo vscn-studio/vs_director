@@ -76,6 +76,44 @@ public static class DirectorReplayIO
             }
         }, cancellationToken);
 
+    /// <summary>Explicitly exports a legacy page container to the current
+    /// independently versioned V3 container. It never changes the source.</summary>
+    public static Task ExportV3Async(string sourcePath, string destinationPath,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(destinationPath);
+        string source = Path.GetFullPath(sourcePath), destination = Path.GetFullPath(destinationPath);
+        if (string.Equals(source, destination, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Replay export destination must differ from the source.", nameof(destinationPath));
+        if (!IsExportPath(destination))
+            throw new ArgumentException("Replay export destination must use .vsdreplay.", nameof(destinationPath));
+
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var existing = DirectorReplayPages.TryOpen(source)
+                ?? throw new InvalidDataException("The source replay does not have a supported page container.");
+            int sourceVersion = existing.Pages?.ContainerVersion ?? 0;
+            if (sourceVersion is < 1 or > 2)
+                throw new NotSupportedException("Only legacy V1/V2 page containers can be exported to V3.");
+            // Keep legacy pages lazy during conversion. The V3 writer consumes
+            // one source page at a time, so a large replay never needs a second
+            // full resident copy of every pose and native state.
+            DirectorReplayDocument document = existing;
+            document.UseV3Pages = true;
+            string? directory = Path.GetDirectoryName(destination);
+            if (directory is null || !Directory.Exists(directory))
+                throw new DirectoryNotFoundException("Replay export directory does not exist.");
+            DirectorReplayPages.Write(destination, document, token: cancellationToken,
+                compression: ResolveCompressionLevel(DirectorReplayCompressionProfile.Balanced), overwrite: false);
+            return destination;
+        }, cancellationToken);
+    }
+
+    private static bool IsExportPath(string path)
+        => path.EndsWith(DirectorReplayPages.PrimaryExtension, StringComparison.OrdinalIgnoreCase);
+
     public static DirectorReplayDocument Load(string path, CancellationToken cancellationToken)
     {
         string fullPath = ValidatePath(path);

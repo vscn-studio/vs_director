@@ -2,6 +2,16 @@ using System.Diagnostics;
 using System.Reflection;
 using VSDirector.Data;
 
+if (args is ["--compare-v3", var source, var destination])
+{
+    try { return await V3Comparison.RunAsync(source, destination); }
+    catch (Exception exception)
+    {
+        Console.Error.WriteLine($"V3 comparison failed. {exception.Message}");
+        return 1;
+    }
+}
+
 if (args.Length == 2 && args[0] == "--cache-probe")
 {
     DirectorReplayDocument cacheProbe = Open(Path.GetFullPath(args[1]));
@@ -12,7 +22,7 @@ if (args.Length == 2 && args[0] == "--cache-probe")
 
 if (args.Length == 0 || !File.Exists(args[0]))
 {
-    Console.Error.WriteLine("Usage: dotnet run --project tests/VSDirector.ReplayBench -- <replay.vsdreplay> [rounds] | --cache-probe <replay.vsdreplay>");
+    Console.Error.WriteLine("Usage: dotnet run --project tests/VSDirector.ReplayBench -- <replay.vsdreplay> [rounds] | --cache-probe <replay.vsdreplay> | --compare-v3 <source.vsdreplay> <new.vsdreplay>");
     return 2;
 }
 
