@@ -41,12 +41,107 @@ public static class DirectorReplayElementTimeline
         double timeSeconds,
         out DirectorReplayElementKeyframe sample)
     {
-        sample = new DirectorReplayElementKeyframe { TrackType = trackType };
-        if (keyframes is null)
+        if (!double.IsFinite(timeSeconds))
         {
+            return TrySampleOrdered(keyframes, trackType, trackId, timeSeconds, out sample);
+        }
+
+        DirectorReplayElementKeyframe? first = null, last = null;
+        DirectorReplayElementKeyframe? previous = null, left = null, right = null, next = null;
+        if (keyframes is not null)
+        {
+            double cutoff = timeSeconds + TimeEpsilon;
+            foreach (DirectorReplayElementKeyframe? keyframe in keyframes)
+            {
+                if (keyframe is null
+                    || keyframe.TrackType != trackType
+                    || trackId != Guid.Empty && keyframe.TrackId != trackId)
+                    continue;
+
+                if (first is null || CompareTimelineKeyframes(keyframe, first) < 0) first = keyframe;
+                if (last is null || CompareTimelineKeyframes(keyframe, last) >= 0) last = keyframe;
+                if (keyframe.TimeSeconds > cutoff)
+                {
+                    if (right is null || CompareTimelineKeyframes(keyframe, right) < 0)
+                    {
+                        next = right;
+                        right = keyframe;
+                    }
+                    else if (next is null || CompareTimelineKeyframes(keyframe, next) < 0)
+                    {
+                        next = keyframe;
+                    }
+                }
+                else if (left is null || CompareTimelineKeyframes(keyframe, left) >= 0)
+                {
+                    previous = left;
+                    left = keyframe;
+                }
+                else if (previous is null || CompareTimelineKeyframes(keyframe, previous) >= 0)
+                {
+                    previous = keyframe;
+                }
+            }
+        }
+
+        if (first is null || timeSeconds + TimeEpsilon < first.TimeSeconds)
+        {
+            sample = EmptySample(trackType);
             return false;
         }
 
+        if (right is null)
+        {
+            if (last!.EndsElement)
+            {
+                sample = EmptySample(trackType);
+                return false;
+            }
+            sample = last.DeepClone();
+            return true;
+        }
+        if (left is null || left.EndsElement)
+        {
+            sample = EmptySample(trackType);
+            return false;
+        }
+
+        if (left.InterpolationToNext == DirectorReplayElementInterpolation.Hold
+            || right.TimeSeconds <= left.TimeSeconds + TimeEpsilon)
+        {
+            sample = left.DeepClone();
+            return true;
+        }
+
+        double amount = Math.Clamp(
+            (timeSeconds - left.TimeSeconds) / (right.TimeSeconds - left.TimeSeconds),
+            0d,
+            1d);
+        sample = SampleSegment(previous, left, right, next, amount);
+        sample.TimeSeconds = timeSeconds;
+        return true;
+    }
+
+    private static DirectorReplayElementKeyframe EmptySample(DirectorReplayElementTrackType trackType)
+        => new() { TrackType = trackType };
+
+    private static int CompareTimelineKeyframes(
+        DirectorReplayElementKeyframe left,
+        DirectorReplayElementKeyframe right)
+    {
+        int time = left.TimeSeconds.CompareTo(right.TimeSeconds);
+        return time != 0 ? time : left.Id.CompareTo(right.Id);
+    }
+
+    internal static bool TrySampleOrdered(
+        IReadOnlyList<DirectorReplayElementKeyframe>? keyframes,
+        DirectorReplayElementTrackType trackType,
+        Guid trackId,
+        double timeSeconds,
+        out DirectorReplayElementKeyframe sample)
+    {
+        sample = EmptySample(trackType);
+        if (keyframes is null) return false;
         List<DirectorReplayElementKeyframe> track = keyframes
             .Where(keyframe => keyframe is not null
                 && keyframe.TrackType == trackType
@@ -54,27 +149,18 @@ public static class DirectorReplayElementTimeline
             .OrderBy(keyframe => keyframe.TimeSeconds)
             .ThenBy(keyframe => keyframe.Id)
             .ToList();
-        if (track.Count == 0 || timeSeconds + TimeEpsilon < track[0].TimeSeconds)
-        {
-            return false;
-        }
+        if (track.Count == 0 || timeSeconds + TimeEpsilon < track[0].TimeSeconds) return false;
 
         int upperIndex = track.FindIndex(keyframe => keyframe.TimeSeconds > timeSeconds + TimeEpsilon);
         if (upperIndex <= 0)
         {
-            if (track[^1].EndsElement)
-            {
-                return false;
-            }
+            if (track[^1].EndsElement) return false;
             sample = track[^1].DeepClone();
             return true;
         }
 
         DirectorReplayElementKeyframe left = track[upperIndex - 1];
-        if (left.EndsElement)
-        {
-            return false;
-        }
+        if (left.EndsElement) return false;
         DirectorReplayElementKeyframe right = track[upperIndex];
         if (left.InterpolationToNext == DirectorReplayElementInterpolation.Hold
             || right.TimeSeconds <= left.TimeSeconds + TimeEpsilon)
@@ -486,73 +572,90 @@ public static class DirectorReplayElementTimeline
     }
 
     // A keyframe owns its outgoing segment. Incoming modes do not alter it.
-    private static DirectorReplayElementKeyframe SampleSegment(
+    internal static DirectorReplayElementKeyframe SampleSegment(
         IReadOnlyList<DirectorReplayElementKeyframe> frames, int index, double u)
+        => SampleSegment(
+            index > 0 ? frames[index - 1] : null,
+            frames[index],
+            frames[index + 1],
+            index + 2 < frames.Count ? frames[index + 2] : null,
+            u);
+
+    private static DirectorReplayElementKeyframe SampleSegment(
+        DirectorReplayElementKeyframe? previous,
+        DirectorReplayElementKeyframe left,
+        DirectorReplayElementKeyframe right,
+        DirectorReplayElementKeyframe? next,
+        double u)
     {
-        DirectorReplayElementKeyframe result = frames[index].DeepClone();
-        result.X = SampleChannel(frames, index, u, frame => frame.X);
-        result.Y = SampleChannel(frames, index, u, frame => frame.Y);
-        result.Z = SampleChannel(frames, index, u, frame => frame.Z);
-        result.Distance = SampleChannel(frames, index, u, frame => frame.Distance);
-        result.Yaw = (float)SampleChannel(frames, index, u, frame => frame.Yaw);
-        result.Pitch = (float)SampleChannel(frames, index, u, frame => frame.Pitch);
-        result.Roll = (float)SampleChannel(frames, index, u, frame => frame.Roll, 360d);
-        result.Fov = (float)SampleChannel(frames, index, u, frame => frame.Fov);
-        result.OffsetX = SampleChannel(frames, index, u, frame => frame.OffsetX);
-        result.OffsetY = SampleChannel(frames, index, u, frame => frame.OffsetY);
-        result.OffsetZ = SampleChannel(frames, index, u, frame => frame.OffsetZ);
-        result.ViewOffsetX = SampleChannel(frames, index, u, frame => frame.ViewOffsetX);
-        result.ViewOffsetY = SampleChannel(frames, index, u, frame => frame.ViewOffsetY);
-        result.ViewOffsetZ = SampleChannel(frames, index, u, frame => frame.ViewOffsetZ);
-        result.FrequencyX = (float)SampleChannel(frames, index, u, frame => frame.FrequencyX);
-        result.AmplitudeX = (float)SampleChannel(frames, index, u, frame => frame.AmplitudeX);
-        result.FrequencyY = (float)SampleChannel(frames, index, u, frame => frame.FrequencyY);
-        result.AmplitudeY = (float)SampleChannel(frames, index, u, frame => frame.AmplitudeY);
-        result.TickRate = (float)SampleChannel(frames, index, u, frame => frame.TickRate);
-        result.TimelapseTick = (int)Math.Round(SampleChannel(frames, index, u, frame => frame.TimelapseTick));
-        result.TimeOfDayTick = (int)Math.Round(SampleChannel(frames, index, u, frame => frame.TimeOfDayTick, 24000d));
-        result.Volume = (float)SampleChannel(frames, index, u, frame => frame.Volume);
-        result.AudioPitch = (float)SampleChannel(frames, index, u, frame => frame.AudioPitch);
-        result.TargetBlend = SampleChannel(frames, index, u, frame => frame.TargetBlend);
-        result.TrackFrameSize = SampleChannel(frames, index, u, frame => frame.TrackFrameSize);
-        result.GradeSepia = (float)SampleChannel(frames, index, u, frame => frame.GradeSepia);
-        result.GradeContrast = (float)SampleChannel(frames, index, u, frame => frame.GradeContrast);
-        result.GradeVignette = (float)SampleChannel(frames, index, u, frame => frame.GradeVignette);
-        result.GradeBloom = (float)SampleChannel(frames, index, u, frame => frame.GradeBloom);
-        result.GradeGlitch = (float)SampleChannel(frames, index, u, frame => frame.GradeGlitch);
-        result.GradeFade = (float)SampleChannel(frames, index, u, frame => frame.GradeFade);
+        DirectorReplayElementKeyframe result = left.DeepClone();
+        result.X = SampleChannel(previous, left, right, next, u, frame => frame.X);
+        result.Y = SampleChannel(previous, left, right, next, u, frame => frame.Y);
+        result.Z = SampleChannel(previous, left, right, next, u, frame => frame.Z);
+        result.Distance = SampleChannel(previous, left, right, next, u, frame => frame.Distance);
+        result.Yaw = (float)SampleChannel(previous, left, right, next, u, frame => frame.Yaw);
+        result.Pitch = (float)SampleChannel(previous, left, right, next, u, frame => frame.Pitch);
+        result.Roll = (float)SampleChannel(previous, left, right, next, u, frame => frame.Roll, 360d);
+        result.Fov = (float)SampleChannel(previous, left, right, next, u, frame => frame.Fov);
+        result.OffsetX = SampleChannel(previous, left, right, next, u, frame => frame.OffsetX);
+        result.OffsetY = SampleChannel(previous, left, right, next, u, frame => frame.OffsetY);
+        result.OffsetZ = SampleChannel(previous, left, right, next, u, frame => frame.OffsetZ);
+        result.ViewOffsetX = SampleChannel(previous, left, right, next, u, frame => frame.ViewOffsetX);
+        result.ViewOffsetY = SampleChannel(previous, left, right, next, u, frame => frame.ViewOffsetY);
+        result.ViewOffsetZ = SampleChannel(previous, left, right, next, u, frame => frame.ViewOffsetZ);
+        result.FrequencyX = (float)SampleChannel(previous, left, right, next, u, frame => frame.FrequencyX);
+        result.AmplitudeX = (float)SampleChannel(previous, left, right, next, u, frame => frame.AmplitudeX);
+        result.FrequencyY = (float)SampleChannel(previous, left, right, next, u, frame => frame.FrequencyY);
+        result.AmplitudeY = (float)SampleChannel(previous, left, right, next, u, frame => frame.AmplitudeY);
+        result.TickRate = (float)SampleChannel(previous, left, right, next, u, frame => frame.TickRate);
+        result.TimelapseTick = (int)Math.Round(SampleChannel(previous, left, right, next, u, frame => frame.TimelapseTick));
+        result.TimeOfDayTick = (int)Math.Round(SampleChannel(previous, left, right, next, u, frame => frame.TimeOfDayTick, 24000d));
+        result.Volume = (float)SampleChannel(previous, left, right, next, u, frame => frame.Volume);
+        result.AudioPitch = (float)SampleChannel(previous, left, right, next, u, frame => frame.AudioPitch);
+        result.TargetBlend = SampleChannel(previous, left, right, next, u, frame => frame.TargetBlend);
+        result.TrackFrameSize = SampleChannel(previous, left, right, next, u, frame => frame.TrackFrameSize);
+        result.GradeSepia = (float)SampleChannel(previous, left, right, next, u, frame => frame.GradeSepia);
+        result.GradeContrast = (float)SampleChannel(previous, left, right, next, u, frame => frame.GradeContrast);
+        result.GradeVignette = (float)SampleChannel(previous, left, right, next, u, frame => frame.GradeVignette);
+        result.GradeBloom = (float)SampleChannel(previous, left, right, next, u, frame => frame.GradeBloom);
+        result.GradeGlitch = (float)SampleChannel(previous, left, right, next, u, frame => frame.GradeGlitch);
+        result.GradeFade = (float)SampleChannel(previous, left, right, next, u, frame => frame.GradeFade);
         return result;
     }
 
     private static double SampleChannel(
-        IReadOnlyList<DirectorReplayElementKeyframe> frames, int i, double u,
+        DirectorReplayElementKeyframe? previous,
+        DirectorReplayElementKeyframe left,
+        DirectorReplayElementKeyframe right,
+        DirectorReplayElementKeyframe? next,
+        double u,
         Func<DirectorReplayElementKeyframe, double> read, double period = 0d)
     {
-        double a = read(frames[i]);
-        double b = a + ChannelDelta(read(frames[i + 1]) - a, period);
-        double duration = frames[i + 1].TimeSeconds - frames[i].TimeSeconds;
-        DirectorReplayElementInterpolation mode = frames[i].InterpolationToNext;
+        double a = read(left);
+        double b = a + ChannelDelta(read(right) - a, period);
+        double duration = right.TimeSeconds - left.TimeSeconds;
+        DirectorReplayElementInterpolation mode = left.InterpolationToNext;
         double value;
         if (mode is DirectorReplayElementInterpolation.Smooth or DirectorReplayElementInterpolation.Hermite)
         {
             double slope = (b - a) / duration;
             double startTangent = slope;
             double endTangent = slope;
-            if (i > 0)
+            if (previous is not null)
             {
-                double before = frames[i].TimeSeconds - frames[i - 1].TimeSeconds;
+                double before = left.TimeSeconds - previous.TimeSeconds;
                 if (before > TimeEpsilon)
                 {
-                    double previousSlope = ChannelDelta(a - read(frames[i - 1]), period) / before;
+                    double previousSlope = ChannelDelta(a - read(previous), period) / before;
                     startTangent = SegmentTangent(previousSlope, slope, before, duration, mode);
                 }
             }
-            if (i + 2 < frames.Count)
+            if (next is not null)
             {
-                double after = frames[i + 2].TimeSeconds - frames[i + 1].TimeSeconds;
+                double after = next.TimeSeconds - right.TimeSeconds;
                 if (after > TimeEpsilon)
                 {
-                    double nextSlope = ChannelDelta(read(frames[i + 2]) - b, period) / after;
+                    double nextSlope = ChannelDelta(read(next) - b, period) / after;
                     endTangent = SegmentTangent(slope, nextSlope, duration, after, mode);
                 }
             }

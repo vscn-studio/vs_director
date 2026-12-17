@@ -131,6 +131,7 @@ internal static class SmokeTests
         ("replay viewport clips normalize clone and persist", RunSync(ReplayViewportClipsNormalizeCloneAndPersist)),
         ("replay visual settings normalize clone migrate and persist", RunSync(ReplayVisualSettingsWork)),
         ("replay curves preserve shape, local control, clock bounds and camera capture", RunSync(ReplayElementCurveChecks.Run)),
+        ("replay element sampling matches the sorted reference without per-sample sorting", RunSync(ReplayElementSamplingChecks.Run)),
         ("replay presets: element end, time effects, follow blend, look-at, usage store", RunSync(ReplayPresetEngineChecks.Run)),
         ("camera view angles: free-camera pitch stored in -90..90 form, presets and blending", RunSync(CameraViewAngleChecks.Run)),
         ("Replay elements normalize sample and persist", RunSync(ReplayElementsNormalizeSampleAndPersist)),
