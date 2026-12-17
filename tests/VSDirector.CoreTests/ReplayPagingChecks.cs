@@ -17,6 +17,8 @@ internal static class ReplayPagingChecks
             CheckReusableDetailScratch();
             CheckSinglePassEventPages(folder);
             CheckPrimaryV3(folder);
+            CheckV3BoundaryDuplicates(folder);
+            CheckReadBatch(folder);
             CheckLegacyPrimaryV1(folder);
             CheckNativeStatePages(folder);
             string path = Path.Combine(folder, "long.vsdreplay.gz");
@@ -310,8 +312,14 @@ internal static class ReplayPagingChecks
         catch (OperationCanceledException) { }
         Require(stale.Actors[0].Samples[0].X == 0, "Cancelled replacement damaged previous recording.");
         DirectorReplayIO.Save(path, doc);
-        try { _ = stale.Actors[0].InitialState; throw new Exception("Reader mixed two replay generations."); }
+        try
+        {
+            using (new DirectorReplayPages.ReadBatch(stale.Pages))
+                _ = stale.Actors[0].InitialState;
+            throw new Exception("Reader mixed two replay generations.");
+        }
         catch (IOException) { }
+        using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
         using (var file = File.OpenWrite(path)) { file.Position = 12; file.WriteByte(99); }
         try { DirectorReplayIO.LoadPagedAsync(path).GetAwaiter().GetResult(); throw new Exception("Future container accepted."); }
         catch (NotSupportedException) { }
@@ -414,8 +422,173 @@ internal static class ReplayPagingChecks
             file.WriteByte((byte)(value ^ 0x40));
         }
         var corrupt = DirectorReplayPages.TryOpen(path)!;
-        try { _ = corrupt.Actors[0].Samples[0]; throw new Exception("V3 page checksum accepted corrupted compressed bytes."); }
+        try
+        {
+            using (new DirectorReplayPages.ReadBatch(corrupt.Pages))
+                _ = corrupt.Actors[0].Samples[0];
+            throw new Exception("V3 page checksum accepted corrupted compressed bytes.");
+        }
         catch (InvalidDataException) { }
+        using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+    }
+
+    private static void CheckV3BoundaryDuplicates(string folder)
+    {
+        string path = Path.Combine(folder, "duplicate-boundary-v3.vsdreplay");
+        var document = new DirectorReplayDocument { UseV3Pages = true, DurationSeconds = 10 };
+        var actor = new DirectorReplayActorTrack { ActorKey = "duplicate-boundary", EntityCode = "game:player", PlayerUid = "boundary" };
+        // A time gap forces a short first segment. The following 64-row
+        // segment ends at row 67 and row 68 repeats its timestamp.
+        const double boundary = 6d + 63d / 32;
+        for (int i = 0; i < 71; i++)
+        {
+            double time = i < 4 ? Math.Max(1, i) : i == 68 ? boundary : 6d + (i - 4) / 32d;
+            actor.Samples.Add(new()
+            {
+                TimeSeconds = time,
+                X = Math.BitIncrement(0.125d * i),
+                Y = -Math.PI * i,
+                Z = Math.E * i,
+                Dimension = i < 70 ? -3 : 6,
+                Yaw = i * .013f,
+                Pitch = i * .007f,
+                Roll = -i * .003f,
+                HeadYaw = i * .005f,
+                HeadPitch = -i * .002f,
+                BodyYaw = i * .004f,
+                HasMotion = true,
+                MotionX = i * .03125d,
+                MotionY = -i * .0625d,
+                MotionZ = i * .09375d,
+                HasThirdPersonPose = true,
+                ThirdPersonBodyYaw = i * .006f,
+                ThirdPersonHeadYaw = i * .008f,
+                ThirdPersonHeadPitch = -i * .009f
+            });
+        }
+        document.Actors.Add(actor);
+        // Normalization coalesces duplicate samples. Exercise the persisted
+        // directory directly, as when exporting from a legacy container.
+        DirectorReplayPages.Write(path, document);
+
+        var persisted = DirectorReplayPages.TryOpen(path) ?? throw new Exception("V3 duplicate-boundary recording could not be opened.");
+        persisted.Pages!.PrefetchEnabled = false;
+        var pagedTrack = persisted.Actors.Single();
+        Require(DirectorReplayTimeSearch.LowerBound(pagedTrack.Samples, boundary, s => s.TimeSeconds) == 67
+            && DirectorReplayTimeSearch.UpperBound(pagedTrack.Samples, boundary, s => s.TimeSeconds) == 69
+            && persisted.Pages.PagesRead == 0, "Duplicate time search missed a boundary or decoded a payload.");
+        Require(DirectorReplayMath.TrySamplePosition(pagedTrack, Math.BitDecrement(boundary), out _)
+            && persisted.Pages.PagesRead == 1
+            && DirectorReplayMath.TrySamplePosition(pagedTrack, boundary, out var selected)
+            && selected.X == actor.Samples[68].X && persisted.Pages.PagesRead == 2,
+            "Duplicate samples did not span two position pages or the later sample was not selected.");
+        double[] queries = [double.NaN, 0, 1, Math.BitIncrement(1d), 3, 4.5, 6, Math.BitDecrement(boundary),
+            boundary, Math.BitIncrement(boundary), 8, 8.05, 8.0625, 10];
+        var residentSample = new DirectorReplayActorSample();
+        var pagedSample = new DirectorReplayActorSample();
+        foreach (double time in queries)
+        foreach (bool interpolate in new[] { true, false })
+        {
+            Require(DirectorReplayMath.TrySample(actor, time, residentSample, interpolate)
+                && DirectorReplayMath.TrySample(pagedTrack, time, pagedSample, interpolate)
+                && SameSampleBits(residentSample, pagedSample),
+                $"V3 full-pose seek differed from resident data at duplicate boundary time {time:R}.");
+
+            Require(DirectorReplayMath.TrySamplePosition(actor, time, interpolate, out var residentPosition)
+                && DirectorReplayMath.TrySamplePosition(pagedTrack, time, interpolate, out var pagedPosition)
+                && SamePositionBits(residentPosition, pagedPosition),
+                $"V3 position seek differed from resident data at duplicate boundary time {time:R}.");
+        }
+    }
+
+    private static bool SameSampleBits(DirectorReplayActorSample a, DirectorReplayActorSample b)
+    {
+        static bool DoubleBits(double left, double right)
+            => BitConverter.DoubleToInt64Bits(left) == BitConverter.DoubleToInt64Bits(right);
+        static bool FloatBits(float left, float right)
+            => BitConverter.SingleToInt32Bits(left) == BitConverter.SingleToInt32Bits(right);
+
+        return DoubleBits(a.TimeSeconds, b.TimeSeconds)
+            && DoubleBits(a.X, b.X) && DoubleBits(a.Y, b.Y) && DoubleBits(a.Z, b.Z)
+            && a.Dimension == b.Dimension
+            && FloatBits(a.Yaw, b.Yaw) && FloatBits(a.Pitch, b.Pitch) && FloatBits(a.Roll, b.Roll)
+            && FloatBits(a.HeadYaw, b.HeadYaw) && FloatBits(a.HeadPitch, b.HeadPitch) && FloatBits(a.BodyYaw, b.BodyYaw)
+            && a.HasThirdPersonPose == b.HasThirdPersonPose
+            && FloatBits(a.ThirdPersonBodyYaw, b.ThirdPersonBodyYaw)
+            && FloatBits(a.ThirdPersonHeadYaw, b.ThirdPersonHeadYaw)
+            && FloatBits(a.ThirdPersonHeadPitch, b.ThirdPersonHeadPitch)
+            && a.HasMotion == b.HasMotion
+            && DoubleBits(a.MotionX, b.MotionX) && DoubleBits(a.MotionY, b.MotionY) && DoubleBits(a.MotionZ, b.MotionZ)
+            && System.Text.Json.JsonSerializer.Serialize(a) == System.Text.Json.JsonSerializer.Serialize(b);
+    }
+
+    private static bool SamePositionBits(DirectorReplayActorPosition a, DirectorReplayActorPosition b)
+        => a.Dimension == b.Dimension
+            && BitConverter.DoubleToInt64Bits(a.X) == BitConverter.DoubleToInt64Bits(b.X)
+            && BitConverter.DoubleToInt64Bits(a.Y) == BitConverter.DoubleToInt64Bits(b.Y)
+            && BitConverter.DoubleToInt64Bits(a.Z) == BitConverter.DoubleToInt64Bits(b.Z);
+
+    private static void CheckReadBatch(string folder)
+    {
+        string path = Path.Combine(folder, "batched-reads.vsdreplay");
+        var document = new DirectorReplayDocument { UseV3Pages = true, DurationSeconds = 10 };
+        for (int actorIndex = 0; actorIndex < 3; actorIndex++)
+        {
+            var actor = new DirectorReplayActorTrack { ActorKey = "batch-" + actorIndex };
+            for (int sample = 0; sample < 96; sample++)
+                actor.Samples.Add(new()
+                {
+                    TimeSeconds = sample * .1,
+                    X = actorIndex * 100 + sample,
+                    Yaw = sample * .01f,
+                    AnimationStates = [new() { Code = "walk", StateCode = "run", IsRunning = true }]
+                });
+            actor.States.Add(new() { TimeSeconds = 0, Data = [1, 2, 3, (byte)actorIndex] });
+            actor.States.Add(new() { TimeSeconds = 4, Data = [4, 5, 6, (byte)actorIndex] });
+            document.Actors.Add(actor);
+        }
+        DirectorReplayIO.Save(path, document);
+        var loaded = DirectorReplayPages.TryOpen(path) ?? throw new Exception("V3 batch fixture could not be opened.");
+        loaded.Pages!.PrefetchEnabled = false;
+        long openedBefore = loaded.Pages.PayloadFileOpens;
+        using (new DirectorReplayPages.ReadBatch(loaded.Pages))
+        {
+            foreach (DirectorReplayActorTrack actor in loaded.Actors)
+            {
+                Require(DirectorReplayMath.TrySamplePosition(actor, 7.35, out _), "Batched position sample failed.");
+                Require(DirectorReplayMath.TrySample(actor, 7.35, new DirectorReplayActorSample()), "Batched pose sample failed.");
+                Require(DirectorReplayMath.FindActorState(actor, 7.35) is { TimeSeconds: 4 }, "Batched checkpoint lookup failed.");
+            }
+            long outerOpen = loaded.Pages.PayloadFileOpens;
+            using (new DirectorReplayPages.ReadBatch(loaded.Pages))
+                _ = loaded.Actors[0].Samples[20];
+            Require(loaded.Pages.PayloadFileOpens == outerOpen, "Nested read batches opened another file handle.");
+        }
+        Require(loaded.Pages.PayloadFileOpens - openedBefore == 1,
+            "A multi-track playback traversal opened one file per page instead of one shared reader.");
+        using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+
+        // Parallel consumers own separate per-thread streams and preserve output.
+        var parallelLoaded = DirectorReplayPages.TryOpen(path) ?? throw new Exception("V3 parallel batch fixture could not be opened.");
+        parallelLoaded.Pages!.PrefetchEnabled = false;
+        var positions = new double[8];
+        Parallel.For(0, positions.Length, worker =>
+        {
+            using var reads = new DirectorReplayPages.ReadBatch(parallelLoaded.Pages);
+            int actorIndex = worker % parallelLoaded.Actors.Count;
+            int sampleIndex = worker % 2 == 0 ? 10 : 70;
+            positions[worker] = parallelLoaded.Actors[actorIndex].Samples[sampleIndex].X;
+        });
+        for (int worker = 0; worker < positions.Length; worker++)
+        {
+            int actorIndex = worker % parallelLoaded.Actors.Count;
+            int sampleIndex = worker % 2 == 0 ? 10 : 70;
+            Require(positions[worker] == parallelLoaded.Actors[actorIndex].Samples[sampleIndex].X,
+                "Concurrent batched page readers returned inconsistent samples.");
+        }
+        Require(parallelLoaded.Pages.PayloadFileOpens >= 6,
+            "Parallel readers did not use independent handles for distinct actor pages.");
+        using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
     }
 
     private static void CheckV3Export(string folder)

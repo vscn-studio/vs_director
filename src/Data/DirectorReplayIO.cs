@@ -101,6 +101,9 @@ public static class DirectorReplayIO
             // one source page at a time, so a large replay never needs a second
             // full resident copy of every pose and native state.
             DirectorReplayDocument document = existing;
+            // This private view is consumed sequentially in one background
+            // read batch. Speculative workers would open competing handles.
+            document.Pages!.PrefetchEnabled = false;
             document.UseV3Pages = true;
             string? directory = Path.GetDirectoryName(destination);
             if (directory is null || !Directory.Exists(directory))

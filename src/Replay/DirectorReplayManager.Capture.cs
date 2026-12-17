@@ -11,8 +11,8 @@ internal sealed partial class DirectorReplayManager
     private readonly DirectorReplayCaptureClock captureClock = new();
     private readonly Dictionary<long, ServerMotionCapture> serverMotionCaptures = new();
     private readonly List<long> expiredServerMotionCaptures = new();
-    private readonly List<Entity> captureCandidates = new();
-    private Comparison<Entity>? captureCandidateComparison;
+    private readonly List<CaptureCandidate> captureScan = new(), captureCandidates = new();
+    private bool captureOrderDirty;
     private readonly MemoryStream captureItemBytes = new(1024);
     private BinaryWriter? captureItemWriter;
     private long recordingRecoveredMotionSamples;
@@ -152,16 +152,61 @@ internal sealed partial class DirectorReplayManager
         foreach (long id in expiredServerMotionCaptures) serverMotionCaptures.Remove(id);
     }
 
-    private int CompareCaptureCandidates(Entity left, Entity right)
+    private readonly record struct CaptureCandidate(Entity Entity, long Id, int Priority);
+
+    // Recheck eligibility on every pass. Items can die and falling blocks can
+    // stop rendering without a change to the client's loaded entity table.
+    private int RefreshCaptureCandidates()
     {
-        int value = actionWorkflowRecordingGhosts.ContainsKey(right).CompareTo(actionWorkflowRecordingGhosts.ContainsKey(left));
-        if (value != 0) return value;
-        value = (right is EntityPlayer).CompareTo(left is EntityPlayer);
-        if (value != 0) return value;
-        value = IsReusableTransientCaptureEntity(right).CompareTo(IsReusableTransientCaptureEntity(left));
-        if (value != 0) return value;
-        value = right.IsCreature.CompareTo(left.IsCreature);
-        return value != 0 ? value : left.EntityId.CompareTo(right.EntityId);
+        int count = 0;
+        foreach (Entity entity in game.LoadedEntities.Values)
+        {
+            if (!TryGetRecordingEligibility(entity, out bool ghost)) continue;
+            int priority = (ghost ? 8 : 0) | (entity is EntityPlayer ? 4 : 0)
+                | (IsReusableTransientCaptureEntity(entity) ? 2 : 0) | (entity.IsCreature ? 1 : 0);
+            if (count < captureScan.Count)
+            {
+                CaptureCandidate previous = captureScan[count];
+                if (!ReferenceEquals(previous.Entity, entity) || previous.Id != entity.EntityId
+                    || previous.Priority != priority)
+                {
+                    captureOrderDirty = true;
+                    captureScan[count] = new(entity, entity.EntityId, priority);
+                }
+            }
+            else
+            {
+                captureOrderDirty = true;
+                captureScan.Add(new(entity, entity.EntityId, priority));
+            }
+            count++;
+        }
+        if (count < captureScan.Count)
+        {
+            captureOrderDirty = true;
+            captureScan.RemoveRange(count, captureScan.Count - count);
+        }
+        if (captureOrderDirty)
+        {
+            captureCandidates.Clear();
+            captureCandidates.AddRange(captureScan);
+            captureCandidates.Sort(static (left, right) => left.Priority != right.Priority
+                ? right.Priority.CompareTo(left.Priority) : left.Id.CompareTo(right.Id));
+            // Actors outside the current capacity still count as loaded when
+            // deciding whether to close a lifetime as a despawn.
+            recordingLoadedEntityIds.Clear();
+            foreach (var candidate in captureScan) recordingLoadedEntityIds.Add(candidate.Id);
+            captureOrderDirty = false;
+        }
+        return Math.Min(count, Math.Clamp(CaptureMaxActors, 1, 2048));
+    }
+
+    private void ClearCaptureCandidates()
+    {
+        captureScan.Clear();
+        captureCandidates.Clear();
+        recordingLoadedEntityIds.Clear();
+        captureOrderDirty = false;
     }
 
     private byte[] SerializeCaptureItem(ItemStack? stack, byte[]? previous)

@@ -32,30 +32,24 @@ internal static class ReplayPositionColumns
         finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
 
-    internal static DirectorReplayActorPosition[] Read(Stream input, int count)
+    internal static DirectorReplayActorPosition[] Read(ReadOnlySpan<byte> bytes, int count)
     {
         if (count < 0 || count > int.MaxValue / BytesPerPosition)
             throw new InvalidDataException("Invalid position page length.");
         int length = count * BytesPerPosition;
         int stride = count * sizeof(double);
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(length);
-        try
+        if (bytes.Length < length) throw new EndOfStreamException("Truncated position data.");
+        if (bytes.Length > length) throw new InvalidDataException("Unexpected trailing position data.");
+        var positions = new DirectorReplayActorPosition[count];
+        for (int i = 0; i < count; i++)
         {
-            Span<byte> bytes = buffer.AsSpan(0, length);
-            input.ReadExactly(bytes);
-            if (input.ReadByte() != -1) throw new InvalidDataException("Unexpected trailing position data.");
-            var positions = new DirectorReplayActorPosition[count];
-            for (int i = 0; i < count; i++)
-            {
-                int offset = i * sizeof(double);
-                positions[i] = new(
-                    BinaryPrimitives.ReadDoubleLittleEndian(bytes[offset..]),
-                    BinaryPrimitives.ReadDoubleLittleEndian(bytes[(stride + offset)..]),
-                    BinaryPrimitives.ReadDoubleLittleEndian(bytes[(2 * stride + offset)..]),
-                    BinaryPrimitives.ReadInt32LittleEndian(bytes[(3 * stride + i * sizeof(int))..]));
-            }
-            return positions;
+            int offset = i * sizeof(double);
+            positions[i] = new(
+                BinaryPrimitives.ReadDoubleLittleEndian(bytes[offset..]),
+                BinaryPrimitives.ReadDoubleLittleEndian(bytes[(stride + offset)..]),
+                BinaryPrimitives.ReadDoubleLittleEndian(bytes[(2 * stride + offset)..]),
+                BinaryPrimitives.ReadInt32LittleEndian(bytes[(3 * stride + i * sizeof(int))..]));
         }
-        finally { ArrayPool<byte>.Shared.Return(buffer); }
+        return positions;
     }
 }

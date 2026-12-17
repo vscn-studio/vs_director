@@ -73,6 +73,43 @@ internal static class V3Comparison
         GC.Collect();
         var original = SeekPositions(source, "Source", times);
         var converted = SeekPositions(destination, "V3", times);
+        VerifyPositions(original, converted, actors, times);
+        Console.WriteLine($"PASS {original.Length} position queries agree bit-for-bit.");
+
+        ReadCheckpoints(source, "Source");
+        ReadCheckpoints(destination, "V3");
+        ValidateCheckpoints(source, destination, actors, states);
+        ValidateFullContent(source, destination, actors);
+    }
+
+    internal static void CompareReads(string path, int rounds)
+    {
+        var overview = ReadOverview(path);
+        double[] times = Fractions.Select(fraction => fraction * overview.Duration).ToArray();
+        Console.WriteLine($"{overview.Actors} actors, {times.Length} seeks per pass, fresh page cache and prefetch off.");
+        Warmup(path, times[2]);
+        for (int i = 0; i < rounds; i++)
+        {
+            bool batchFirst = i % 2 == 1;
+            CompareReadMode(path, "position only", times, overview.Actors, batchFirst);
+            CompareReadMode(path, "full pose", times, overview.Actors, !batchFirst);
+        }
+        Console.WriteLine($"PASS {rounds} rounds of batched and individual position/full-pose reads agree bit-for-bit.");
+    }
+
+    private static void CompareReadMode(string path, string mode, double[] times, int actors, bool batchFirst)
+    {
+        bool fullPose = mode == "full pose";
+        var first = SeekPositions(path, (batchFirst ? "Batched " : "Individual ") + mode,
+            times, batchFirst, fullPose);
+        var second = SeekPositions(path, (batchFirst ? "Individual " : "Batched ") + mode,
+            times, !batchFirst, fullPose);
+        VerifyPositions(first, second, actors, times);
+    }
+
+    private static void VerifyPositions((bool Found, DirectorReplayActorPosition Position)[] original,
+        (bool Found, DirectorReplayActorPosition Position)[] converted, int actors, double[] times)
+    {
         for (int i = 0; i < original.Length; i++)
         {
             var x = original[i];
@@ -82,12 +119,6 @@ internal static class V3Comparison
                 || x.Position.Dimension != y.Position.Dimension)
                 throw new InvalidDataException($"Position differs for actor {i % actors} at {times[i / actors]:R}s.");
         }
-        Console.WriteLine($"PASS {original.Length} position queries agree bit-for-bit.");
-
-        ReadCheckpoints(source, "Source");
-        ReadCheckpoints(destination, "V3");
-        ValidateCheckpoints(source, destination, actors, states);
-        ValidateFullContent(source, destination, actors);
     }
 
     private static void ValidateFullContent(string source, string destination, int actors)
@@ -187,7 +218,7 @@ internal static class V3Comparison
     }
 
     private static (bool Found, DirectorReplayActorPosition Position)[] SeekPositions(
-        string path, string version, double[] times)
+        string path, string version, double[] times, bool batch = true, bool fullPose = false)
     {
         var doc = Open(path);
         var result = new (bool, DirectorReplayActorPosition)[checked(times.Length * doc.Actors.Count)];
@@ -198,10 +229,23 @@ internal static class V3Comparison
             for (int i = 0; i < times.Length; i++)
             {
                 long start = Stopwatch.GetTimestamp();
-                foreach (var actor in doc.Actors)
+                using (new DirectorReplayPages.ReadBatch(batch ? doc.Pages : null))
                 {
-                    bool found = DirectorReplayMath.TrySamplePosition(actor, times[i], out var position);
-                    result[index++] = (found, position);
+                    var sampled = new DirectorReplayActorSample();
+                    foreach (var actor in doc.Actors)
+                    {
+                        bool found;
+                        DirectorReplayActorPosition position;
+                        if (fullPose)
+                        {
+                            found = DirectorReplayMath.TrySample(actor, times[i], sampled);
+                            position = found
+                                ? new(sampled.X, sampled.Y, sampled.Z, sampled.Dimension)
+                                : default;
+                        }
+                        else found = DirectorReplayMath.TrySamplePosition(actor, times[i], out position);
+                        result[index++] = (found, position);
+                    }
                 }
                 elapsed[i] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
             }
@@ -217,6 +261,7 @@ internal static class V3Comparison
         long bytes = 0;
         using (var measurement = new Measurement($"{version} all checkpoints", doc.Pages))
         {
+            using var reads = new DirectorReplayPages.ReadBatch(doc.Pages);
             foreach (var actor in doc.Actors)
             {
                 bytes += actor.InitialState.Length;
@@ -313,9 +358,10 @@ internal static class V3Comparison
             long pageReads = pages.Sum(static page => page?.PagesRead ?? 0);
             long compressedBytes = pages.Sum(static page => page?.CompressedBytesRead ?? 0);
             long cacheHits = pages.Sum(static page => page?.CacheHits ?? 0);
+            long opens = pages.Sum(static page => page?.PayloadFileOpens ?? 0);
             Console.WriteLine($"{name} wall={elapsed:F2}ms cpu={cpuMs:F2}ms allocated={bytes} bytes " +
                 $"GC0/1/2={GC.CollectionCount(0) - gc0}/{GC.CollectionCount(1) - gc1}/{GC.CollectionCount(2) - gc2}" +
-                (pages.Length == 0 ? "" : $" pages={pageReads} compressedBytes={compressedBytes} cacheHits={cacheHits}"));
+                (pages.Length == 0 ? "" : $" pages={pageReads} compressedBytes={compressedBytes} cacheHits={cacheHits} opens={opens}"));
         }
     }
 }

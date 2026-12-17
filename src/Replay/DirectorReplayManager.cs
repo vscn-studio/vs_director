@@ -5857,18 +5857,15 @@ internal sealed partial class DirectorReplayManager : IDisposable
             return;
         }
 
-        List<Entity> loadedEntities = LoadedCaptureEntities(applyCapacity: false);
-        recordingLoadedEntityIds.Clear();
-        foreach (Entity entity in loadedEntities) recordingLoadedEntityIds.Add(entity.EntityId);
+        int captureCount = RefreshCaptureCandidates();
         recordingPreviouslyVisibleActors.Clear();
         recordingPreviouslyVisibleActors.AddRange(recordingVisibleActors);
         recordingNextVisibleActors.Clear();
         int recoveryBudget = 512;
         long recoveryTicks = Stopwatch.Frequency / 500;
-        int captureCount = Math.Min(loadedEntities.Count, Math.Clamp(CaptureMaxActors, 1, 2048));
         for (int index = 0; index < captureCount; index++)
         {
-            Entity entity = loadedEntities[index];
+            Entity entity = captureCandidates[index].Entity;
             DirectorReplayActorTrack? track = EnsureActor(entity, timeSeconds);
             if (track is null)
             {
@@ -5915,8 +5912,10 @@ internal sealed partial class DirectorReplayManager : IDisposable
     private void CaptureFullEntityStates(double timeSeconds)
     {
         CaptureClock(timeSeconds);
-        foreach (Entity entity in LoadedCaptureEntities())
+        int captureCount = RefreshCaptureCandidates();
+        for (int index = 0; index < captureCount; index++)
         {
+            Entity entity = captureCandidates[index].Entity;
             DirectorReplayActorTrack? track = EnsureActor(entity, timeSeconds);
             if (track is null)
             {
@@ -5934,9 +5933,10 @@ internal sealed partial class DirectorReplayManager : IDisposable
             return;
         }
 
-        foreach (Entity entity in LoadedCaptureEntities())
+        int captureCount = RefreshCaptureCandidates();
+        for (int index = 0; index < captureCount; index++)
         {
-            pendingEntityStateCaptures.Enqueue(entity.EntityId);
+            pendingEntityStateCaptures.Enqueue(captureCandidates[index].Id);
         }
     }
 
@@ -6026,18 +6026,6 @@ internal sealed partial class DirectorReplayManager : IDisposable
         }
     }
 
-    private List<Entity> LoadedCaptureEntities(bool applyCapacity = true)
-    {
-        captureCandidates.Clear();
-        foreach (Entity entity in capi.World.LoadedEntities.Values)
-            if (IsRecordingCaptureEntityEligible(entity)) captureCandidates.Add(entity);
-        captureCandidates.Sort(captureCandidateComparison ??= CompareCaptureCandidates);
-        int capacity = Math.Clamp(CaptureMaxActors, 1, 2048);
-        if (applyCapacity && captureCandidates.Count > capacity)
-            captureCandidates.RemoveRange(capacity, captureCandidates.Count - capacity);
-        return captureCandidates;
-    }
-
     private bool IsRecordingActorStillLoaded(
         DirectorReplayActorTrack track,
         HashSet<long> loadedEntityIds)
@@ -6088,12 +6076,17 @@ internal sealed partial class DirectorReplayManager : IDisposable
     }
 
     private bool IsRecordingCaptureEntityEligible(Entity? entity)
+        => TryGetRecordingEligibility(entity, out _);
+
+    private bool TryGetRecordingEligibility(Entity? entity, out bool ghost)
     {
+        ghost = false;
         if (entity is null || actionWorkflowRecordingExcludedEntities.Contains(entity))
         {
             return false;
         }
-        return actionWorkflowRecordingGhosts.ContainsKey(entity) || IsCaptureEntityEligible(entity);
+        ghost = actionWorkflowRecordingGhosts.ContainsKey(entity);
+        return ghost || IsCaptureEntityEligible(entity);
     }
 
     private static bool IsReusableTransientCaptureEntity(Entity entity)
@@ -7818,6 +7811,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
     private void ApplyPlaybackFrame(Playback active)
     {
+        using var reads = new DirectorReplayPages.ReadBatch(active.Document.Pages);
         if (active.WorldPlayback is { } world && CanPreloadRemoteTerrain?.Invoke() == true)
         {
             var plan = BuildPlaybackPreloadWindow(active.Document, active.TimeSeconds, active.PreloadPlan);
@@ -8334,10 +8328,14 @@ internal sealed partial class DirectorReplayManager : IDisposable
             if (Stopwatch.GetElapsedTime(active.ProfileStarted).TotalSeconds >= 5)
             {
                 long pages = active.Document.Pages?.PagesRead ?? 0;
-                capi.Logger.Debug("VS Director replay update: avg {0:0.00}ms, peak {1:0.00}ms, events/audio {2:0.00}ms, actors {3}, sounds {4}, voice streams {5}, decoded pages {6}.",
+                long opens = active.Document.Pages?.PayloadFileOpens ?? 0;
+                capi.Logger.Debug("VS Director replay update: avg {0:0.00}ms, peak {1:0.00}ms, events/audio {2:0.00}ms, actors {3}, sounds {4}, voice streams {5}, decoded pages {6}, page-file opens {7}.",
                     active.ProfileTotalMs / active.ProfileFrames, active.ProfilePeakMs, active.ProfileEventsMs / active.ProfileFrames,
-                    active.Bindings.Count, active.ReplaySounds.Count, active.VoiceStream?.ActiveSources ?? 0, pages - active.ProfilePages);
-                active.ProfileStarted = Stopwatch.GetTimestamp(); active.ProfilePages = pages;
+                    active.Bindings.Count, active.ReplaySounds.Count, active.VoiceStream?.ActiveSources ?? 0,
+                    pages - active.ProfilePages, opens - active.ProfileFileOpens);
+                active.ProfileStarted = Stopwatch.GetTimestamp();
+                active.ProfilePages = pages;
+                active.ProfileFileOpens = opens;
                 active.ProfileFrames = 0; active.ProfileTotalMs = active.ProfilePeakMs = active.ProfileEventsMs = 0;
             }
         }
@@ -11341,6 +11339,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
         try
         {
+            using var reads = new DirectorReplayPages.ReadBatch(starting.Document.Pages);
             if (!starting.ChunksReady)
             {
                 if ((CanPreloadRemoteTerrain?.Invoke() == true && !UpdatePreloadReadiness(starting))
@@ -11574,7 +11573,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
         recordingVisibleActors.Clear();
         recordingNextVisibleActors.Clear();
         recordingPreviouslyVisibleActors.Clear();
-        recordingLoadedEntityIds.Clear();
+        ClearCaptureCandidates();
         recordingBlockEntities.Clear();
         recordingBlockStates.Clear();
         pendingBlockChanges.Clear();
@@ -11593,7 +11592,6 @@ internal sealed partial class DirectorReplayManager : IDisposable
         renderedCapturePoses.Clear();
         serverMotionCaptures.Clear();
         expiredServerMotionCaptures.Clear();
-        captureCandidates.Clear();
         recordingRecoveredMotionSamples = 0;
         decodedSnapshotChunkKey = null;
         decodedSnapshotSolid = null;
@@ -11698,7 +11696,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
     private sealed class Playback
     {
-        public long ProfileStarted = Stopwatch.GetTimestamp(), ProfilePages;
+        public long ProfileStarted = Stopwatch.GetTimestamp(), ProfilePages, ProfileFileOpens;
         public int ProfileFrames;
         public double ProfileTotalMs, ProfilePeakMs, ProfileEventsMs;
         public Playback(

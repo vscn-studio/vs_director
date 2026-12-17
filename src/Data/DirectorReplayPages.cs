@@ -30,6 +30,8 @@ public sealed partial class DirectorReplayPages
     public long PagesRead { get; private set; }
     /// <summary>Compressed replay payload bytes read by page decoders. OS cache hits are included.</summary>
     public long CompressedBytesRead { get; private set; }
+    private long payloadFileOpens;
+    public long PayloadFileOpens => Interlocked.Read(ref payloadFileOpens);
     public long CacheHits { get; private set; }
     public bool PrefetchEnabled { get; set; } = true;
     private static readonly JsonSerializerOptions Options = new() { PropertyNameCaseInsensitive = true };
@@ -282,20 +284,36 @@ public sealed partial class DirectorReplayPages
         int Local(int index, int page) => index - (starts is null ? page * size : starts[page]);
         double TimeAt(int index)
         {
+            if (index == 0) return times[0][0];
             int page = PageOf(index);
             return times[page][Local(index, page)];
         }
         int Search(double time, bool inclusive)
         {
-            int low = 0, high = count;
+            // Locate the first page whose final timestamp can contain the
+            // requested bound. This avoids a global search that repeatedly
+            // maps midpoint indices back to page numbers.
+            int pageLow = 0, pageHigh = times.Length;
+            while (pageLow < pageHigh)
+            {
+                int page = pageLow + (pageHigh - pageLow) / 2;
+                double pageLast = times[page][^1];
+                if (inclusive ? pageLast <= time : pageLast < time) pageLow = page + 1;
+                else pageHigh = page;
+            }
+            if (pageLow == times.Length) return count;
+
+            int candidatePage = pageLow;
+            double[] pageTimes = times[candidatePage];
+            int low = 0, high = pageTimes.Length;
             while (low < high)
             {
-                int mid = low + (high - low) / 2;
-                int page = PageOf(mid);
-                double at = times[page][Local(mid, page)];
-                if (inclusive ? at <= time : at < time) low = mid + 1; else high = mid;
+                int middle = low + (high - low) / 2;
+                double at = pageTimes[middle];
+                if (inclusive ? at <= time : at < time) low = middle + 1;
+                else high = middle;
             }
-            return low;
+            return (starts is null ? candidatePage * size : starts[candidatePage]) + low;
         }
         return new(count, index =>
         {
@@ -324,6 +342,59 @@ public sealed partial class DirectorReplayPages
     private readonly HashSet<string> prefetching = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<object>> loading = new();
 
+    // The lazy lists can be traversed by a frame, an export and background
+    // prefetch at the same time. Never share a stream cursor across threads.
+    [ThreadStatic] private static (DirectorReplayPages? Owner, FileStream? File) currentReader;
+
+    /// <summary>One synchronous traversal. Open lazily on the first cache miss
+    /// and release the generation-checked handle before leaving the frame.</summary>
+    public readonly ref struct ReadBatch
+    {
+        private readonly (DirectorReplayPages? Owner, FileStream? File) previous;
+        private readonly bool ownsReader;
+
+        public ReadBatch(DirectorReplayPages? pages)
+        {
+            if (pages is null || ReferenceEquals(currentReader.Owner, pages)) return;
+            previous = currentReader;
+            currentReader = (pages, null);
+            ownsReader = true;
+        }
+
+        public void Dispose()
+        {
+            if (!ownsReader) return;
+            FileStream? file = currentReader.File;
+            currentReader = previous;
+            file?.Dispose();
+        }
+    }
+
+    private FileStream OpenPageFile()
+    {
+        // Each compressed page is read in one operation. Avoid allocating a
+        // second 4 KiB read-ahead buffer for small, non-contiguous payloads.
+        var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            bufferSize: 1, FileOptions.RandomAccess);
+        Interlocked.Increment(ref payloadFileOpens);
+        try
+        {
+            if (header.Generation != Guid.Empty)
+            {
+                file.Position = 16;
+                Span<byte> generation = stackalloc byte[16];
+                file.ReadExactly(generation);
+                if (new Guid(generation) != header.Generation) throw new IOException("Replay was replaced during playback.");
+            }
+            return file;
+        }
+        catch
+        {
+            file.Dispose();
+            throw;
+        }
+    }
+
     private T Read<T>(string key, int index)
     {
         int size = header.PageSizes.GetValueOrDefault(key, PageSize);
@@ -345,6 +416,12 @@ public sealed partial class DirectorReplayPages
                 || !header.Entries.TryGetValue(entryName, out var entry) || entry.DecodedBytes * 3 > CacheLimit) return;
             prefetching.Add(entryName);
         }
+        QueuePrefetch<T>(entryName);
+    }
+
+    // Keep the task closure off the cache-hit path.
+    private void QueuePrefetch<T>(string entryName)
+    {
         _ = Task.Run(() =>
         {
             try { _ = GetPage<T>(entryName); }
@@ -365,8 +442,8 @@ public sealed partial class DirectorReplayPages
         }
         // Never hold the shared LRU lock during I/O/decompression. Background
         // PCM export and prefetch cannot block cached actor reads.
-        var pending = loading.GetOrAdd(entryName, _ => new Lazy<object>(() => DecodePage<T>(entryName),
-            LazyThreadSafetyMode.ExecutionAndPublication));
+        var pending = loading.GetOrAdd(entryName, static (name, owner) =>
+            new Lazy<object>(() => owner.DecodePage<T>(name), LazyThreadSafetyMode.ExecutionAndPublication), this);
         try { return (T[])pending.Value; }
         finally { loading.TryRemove(new KeyValuePair<string, Lazy<object>>(entryName, pending)); }
     }
@@ -374,14 +451,8 @@ public sealed partial class DirectorReplayPages
     private object DecodePage<T>(string entryName)
     {
         if (!header.Entries.TryGetValue(entryName, out var entry)) throw new InvalidDataException("Replay page missing: " + entryName);
-        using var file = File.OpenRead(path);
-        if (header.Generation != Guid.Empty)
-        {
-            file.Position = 16;
-            Span<byte> generation = stackalloc byte[16];
-            file.ReadExactly(generation);
-            if (new Guid(generation) != header.Generation) throw new IOException("Replay was replaced during playback.");
-        }
+        using var standalone = ReferenceEquals(currentReader.Owner, this) ? null : OpenPageFile();
+        FileStream file = standalone ?? (currentReader.File ??= OpenPageFile());
         if (entry.Offset < 12 || entry.Bytes < 0 || entry.Offset > file.Length - entry.Bytes) throw new InvalidDataException("Invalid replay page offset.");
         file.Position = entry.Offset;
         byte[] compressed = entry.Bytes <= RetainedPageBufferLimit
@@ -391,9 +462,6 @@ public sealed partial class DirectorReplayPages
         try
         {
             file.ReadExactly(compressed.AsSpan(0, entry.Bytes));
-            using var memory = new MemoryStream(compressed, 0, entry.Bytes, writable: false);
-            using Stream stream = header.Generation != Guid.Empty ? new BrotliStream(memory, CompressionMode.Decompress)
-                : new GZipStream(memory, CompressionMode.Decompress);
             if (header.ContainerVersion >= 3)
             {
                 if (entry.Codec != entry.StreamType + "-brotli-v1" || header.StreamVersions.GetValueOrDefault(entry.StreamType) != 1)
@@ -404,53 +472,33 @@ public sealed partial class DirectorReplayPages
                 byte[] payload = length <= RetainedPageBufferLimit
                     ? rentedRaw = ArrayPool<byte>.Shared.Rent(length)
                     : GC.AllocateUninitializedArray<byte>(length);
-                try { stream.ReadExactly(payload.AsSpan(0, length)); }
-                catch (EndOfStreamException e) { throw new InvalidDataException("Truncated replay page.", e); }
-                catch (InvalidOperationException e) { throw new InvalidDataException("Corrupt replay page compression.", e); }
-                if (stream.ReadByte() != -1 || !entry.HasChecksum
-                    || Crc32(payload.AsSpan(0, length)) != entry.Checksum)
-                    throw new InvalidDataException("Replay page length or checksum differs.");
-                // Decoders own their results. Never expose unused pool capacity
-                // or retain the compressed/decompressed input in the page cache.
-                using var raw = new MemoryStream(payload, 0, length, writable: false);
-                if (typeof(T) == typeof(DirectorReplayActorPosition))
-                    values = (T[])(object)ReplayPositionColumns.Read(raw, entry.Times!.Length);
-                else if (typeof(T) == typeof(DirectorReplayActorState) && entry.StreamType == "actor-checkpoints")
-                    values = (T[])(object)ReplayCheckpointPage.ReadStates(raw, entry.Times!);
-                else if (typeof(T) == typeof(byte[]) && entry.StreamType == "actor-initial-state")
-                    values = (T[])(object)ReplayCheckpointPage.ReadInitial(raw, 1);
-                else if (typeof(T) == typeof(byte[]) && entry.StreamType == "world-block-entities")
+                Span<byte> decoded = payload.AsSpan(0, length);
+                BrotliDecoder decoder = default;
+                try
                 {
-                    if (!entryName.StartsWith("worldbe/", StringComparison.Ordinal)
-                        || !int.TryParse(entryName.AsSpan(8), out int group)
-                        || (uint)group >= (uint)header.BlockEntityGroups.Count)
-                        throw new InvalidDataException("Unknown block entity page.");
-                    values = (T[])(object)ReplayWorldPages.Read(raw, header.BlockEntityGroups[group].Length);
+                    var status = decoder.Decompress(compressed.AsSpan(0, entry.Bytes), decoded,
+                        out int consumed, out int written);
+                    if (status != OperationStatus.Done || consumed != entry.Bytes || written != length)
+                        throw new InvalidDataException("Replay page compression or length differs.");
                 }
-                else if (typeof(T) == typeof(DirectorReplayActorSample)
-                    && entry.StreamType == "actor-details")
-                {
-                    var details = ReplayDetailPage.Read(raw, entry.Times!);
-                    string positionKey = entryName.Replace("/samples/", "/positions/", StringComparison.Ordinal);
-                    DirectorReplayActorPosition[] positions = GetPage<DirectorReplayActorPosition>(positionKey);
-                    if (positions.Length != details.Length) throw new InvalidDataException("Replay position page count differs.");
-                    for (int i = 0; i < details.Length; i++)
-                    {
-                        details[i].X = positions[i].X; details[i].Y = positions[i].Y;
-                        details[i].Z = positions[i].Z; details[i].Dimension = positions[i].Dimension;
-                    }
-                    values = (T[])(object)details;
-                }
-                else values = JsonSerializer.Deserialize<T[]>(raw, Options)
-                    ?? throw new InvalidDataException("Empty replay page.");
+                finally { decoder.Dispose(); }
+                if (!entry.HasChecksum || Crc32(decoded) != entry.Checksum)
+                    throw new InvalidDataException("Replay page checksum differs.");
+                values = ReadV3Payload<T>(entryName, entry, payload, length);
                 if (entry.Times is { } times && values.Length != times.Length)
                     throw new InvalidDataException("Page item count differs from its time index.");
             }
-            else values = header.Generation != Guid.Empty && typeof(T) == typeof(DirectorReplayActorSample)
-                ? (T[])(object)(header.ContainerVersion >= 2
-                    ? DirectorReplaySampleCodec.ReadCompact(stream, entry.Times!)
-                    : DirectorReplaySampleCodec.Read(stream, entry.Times!))
-                : JsonSerializer.Deserialize<T[]>(stream, Options) ?? throw new InvalidDataException("Empty replay page.");
+            else
+            {
+                using var memory = new MemoryStream(compressed, 0, entry.Bytes, writable: false);
+                using Stream stream = header.Generation != Guid.Empty ? new BrotliStream(memory, CompressionMode.Decompress)
+                    : new GZipStream(memory, CompressionMode.Decompress);
+                values = header.Generation != Guid.Empty && typeof(T) == typeof(DirectorReplayActorSample)
+                    ? (T[])(object)(header.ContainerVersion >= 2
+                        ? DirectorReplaySampleCodec.ReadCompact(stream, entry.Times!)
+                        : DirectorReplaySampleCodec.Read(stream, entry.Times!))
+                    : JsonSerializer.Deserialize<T[]>(stream, Options) ?? throw new InvalidDataException("Empty replay page.");
+            }
         }
         finally
         {
@@ -475,6 +523,45 @@ public sealed partial class DirectorReplayPages
             }
         }
         return values;
+    }
+
+    // Decoders own their results. Never expose unused pool capacity or retain
+    // the compressed/decompressed input in the page cache.
+    private T[] ReadV3Payload<T>(string entryName, Page entry, byte[] payload, int length)
+    {
+        if (typeof(T) == typeof(DirectorReplayActorPosition))
+            return (T[])(object)ReplayPositionColumns.Read(payload.AsSpan(0, length), entry.Times!.Length);
+        if (entry.StreamType.EndsWith("-json", StringComparison.Ordinal))
+            return JsonSerializer.Deserialize<T[]>(payload.AsSpan(0, length), Options)
+                ?? throw new InvalidDataException("Empty replay page.");
+
+        using var raw = new MemoryStream(payload, 0, length, writable: false);
+        if (typeof(T) == typeof(DirectorReplayActorState) && entry.StreamType == "actor-checkpoints")
+            return (T[])(object)ReplayCheckpointPage.ReadStates(raw, entry.Times!);
+        if (typeof(T) == typeof(byte[]) && entry.StreamType == "actor-initial-state")
+            return (T[])(object)ReplayCheckpointPage.ReadInitial(raw, 1);
+        if (typeof(T) == typeof(byte[]) && entry.StreamType == "world-block-entities")
+        {
+            if (!entryName.StartsWith("worldbe/", StringComparison.Ordinal)
+                || !int.TryParse(entryName.AsSpan(8), out int group)
+                || (uint)group >= (uint)header.BlockEntityGroups.Count)
+                throw new InvalidDataException("Unknown block entity page.");
+            return (T[])(object)ReplayWorldPages.Read(raw, header.BlockEntityGroups[group].Length);
+        }
+        if (typeof(T) == typeof(DirectorReplayActorSample) && entry.StreamType == "actor-details")
+        {
+            var details = ReplayDetailPage.Read(raw, entry.Times!);
+            string positionKey = entryName.Replace("/samples/", "/positions/", StringComparison.Ordinal);
+            DirectorReplayActorPosition[] positions = GetPage<DirectorReplayActorPosition>(positionKey);
+            if (positions.Length != details.Length) throw new InvalidDataException("Replay position page count differs.");
+            for (int i = 0; i < details.Length; i++)
+            {
+                details[i].X = positions[i].X; details[i].Y = positions[i].Y;
+                details[i].Z = positions[i].Z; details[i].Dimension = positions[i].Dimension;
+            }
+            return (T[])(object)details;
+        }
+        return JsonSerializer.Deserialize<T[]>(raw, Options) ?? throw new InvalidDataException("Empty replay page.");
     }
 
     public static void Write(string sourcePath, DirectorReplayDocument document, string companionStamp = "", CancellationToken token = default,
@@ -518,6 +605,7 @@ public sealed partial class DirectorReplayPages
         {
             using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
             {
+                using var sourceReads = new ReadBatch(document.Pages);
                 using var binary = new BinaryWriter(file, System.Text.Encoding.UTF8, true);
                 using var pageBuffer = new MemoryStream();
                 using var compactBuffer = new MemoryStream();

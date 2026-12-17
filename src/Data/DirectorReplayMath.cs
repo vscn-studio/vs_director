@@ -23,6 +23,7 @@ public static class DirectorReplayMath
         }
 
         cancellationToken.ThrowIfCancellationRequested();
+        using var reads = new DirectorReplayPages.ReadBatch(source?.Pages);
         DateTimeOffset now = DateTimeOffset.UtcNow;
         int sourceSchemaVersion = source?.SchemaVersion
             ?? DirectorReplayDocument.CurrentSchemaVersion;
@@ -408,7 +409,8 @@ public static class DirectorReplayMath
 
         double time = double.IsFinite(timeSeconds) ? Math.Max(0d, timeSeconds) : 0d;
         // Keep the first sample at the initial timestamp, even if it occurs twice.
-        if (DirectorReplayTimeSearch.LowerBound(samples, time, static s => s.TimeSeconds) == 0)
+        double firstTime = timeAt?.Invoke(0) ?? samples.IndexedTime?.Invoke(0) ?? samples[0].TimeSeconds;
+        if (time <= firstTime)
         {
             position = positions is null ? PositionOf(samples[0]) : positions[0];
             return true;
@@ -480,7 +482,8 @@ public static class DirectorReplayMath
         }
 
         double time = double.IsFinite(timeSeconds) ? Math.Max(0d, timeSeconds) : 0d;
-        if (DirectorReplayTimeSearch.LowerBound(samples, time, static s => s.TimeSeconds) == 0)
+        double firstTime = samples.IndexedTime?.Invoke(0) ?? samples[0].TimeSeconds;
+        if (time <= firstTime)
         {
             CopySample(samples[0], sample);
             if (!sample.HasMotion && samples.Count > 1)
@@ -490,7 +493,8 @@ public static class DirectorReplayMath
             return true;
         }
 
-        if (DirectorReplayTimeSearch.UpperBound(samples, time, static s => s.TimeSeconds) == samples.Count)
+        int upperBound = DirectorReplayTimeSearch.UpperBound(samples, time, static s => s.TimeSeconds);
+        if (upperBound == samples.Count)
         {
             CopySample(samples[^1], sample);
             if (!sample.HasMotion && samples.Count > 1)
@@ -500,7 +504,7 @@ public static class DirectorReplayMath
             return true;
         }
 
-        int high = Math.Clamp(DirectorReplayTimeSearch.UpperBound(samples, time, static s => s.TimeSeconds), 1, samples.Count - 1);
+        int high = Math.Clamp(upperBound, 1, samples.Count - 1);
         int low = high - 1;
 
         DirectorReplayActorSample left = samples[low];

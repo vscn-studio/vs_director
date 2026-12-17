@@ -17,6 +17,7 @@ internal static class DirectorReplayCaptureChecks
     {
         Assembly assembly = typeof(VSDirectorModSystem).Assembly;
         Type managerType = assembly.GetType("VSDirector.Replay.DirectorReplayManager", true)!;
+        DirectorReplayCandidateChecks.Run(managerType);
         object manager = RuntimeHelpers.GetUninitializedObject(managerType);
         void Set(string field, object? value) => AccessTools.Field(managerType, field).SetValue(manager, value);
         Set("captureItemBytes", new MemoryStream(1024));

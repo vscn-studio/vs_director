@@ -242,8 +242,8 @@ internal static class ReplayPositionChecks
         long bytes = ReplayPositionColumns.Write(stream, poses);
         if (bytes != 28L * poses.Length || stream.Length != bytes)
             throw new InvalidDataException("Position payload size differs.");
-        stream.Position = 0;
-        var positions = ReplayPositionColumns.Read(stream, poses.Length);
+        ReadOnlySpan<byte> payload = stream.GetBuffer().AsSpan(0, checked((int)bytes));
+        var positions = ReplayPositionColumns.Read(payload, poses.Length);
         for (int i = 0; i < poses.Length; i++)
         {
             var pose = poses[i];
@@ -251,15 +251,12 @@ internal static class ReplayPositionChecks
                 throw new InvalidDataException($"Position precision lost at sample {i}.");
         }
 
-        stream.Position = 0;
         bool trailingRejected = false;
-        try { _ = ReplayPositionColumns.Read(stream, poses.Length - 1); }
+        try { _ = ReplayPositionColumns.Read(payload, poses.Length - 1); }
         catch (InvalidDataException) { trailingRejected = true; }
         if (!trailingRejected) throw new InvalidDataException("Trailing position data was ignored.");
-        stream.Position = 0;
-        stream.SetLength(bytes - 1);
         bool truncationRejected = false;
-        try { _ = ReplayPositionColumns.Read(stream, poses.Length); }
+        try { _ = ReplayPositionColumns.Read(payload[..^1], poses.Length); }
         catch (EndOfStreamException) { truncationRejected = true; }
         if (!truncationRejected) throw new InvalidDataException("A truncated position page was accepted.");
         return positions;

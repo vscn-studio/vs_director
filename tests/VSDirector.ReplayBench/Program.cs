@@ -12,6 +12,13 @@ if (args is ["--compare-v3", var source, var destination])
     }
 }
 
+if (args.Length is 2 or 3 && args[0] == "--compare-reads")
+{
+    int passes = args.Length == 3 && int.TryParse(args[2], out int requested) ? Math.Clamp(requested, 1, 10) : 5;
+    V3Comparison.CompareReads(Path.GetFullPath(args[1]), passes);
+    return 0;
+}
+
 if (args.Length == 2 && args[0] == "--cache-probe")
 {
     DirectorReplayDocument cacheProbe = Open(Path.GetFullPath(args[1]));
@@ -22,7 +29,7 @@ if (args.Length == 2 && args[0] == "--cache-probe")
 
 if (args.Length == 0 || !File.Exists(args[0]))
 {
-    Console.Error.WriteLine("Usage: dotnet run --project tests/VSDirector.ReplayBench -- <replay.vsdreplay> [rounds] | --cache-probe <replay.vsdreplay> | --compare-v3 <source.vsdreplay> <new.vsdreplay>");
+    Console.Error.WriteLine("Usage: dotnet run --project tests/VSDirector.ReplayBench -- <replay.vsdreplay> [rounds] | --cache-probe <replay.vsdreplay> | --compare-v3 <source.vsdreplay> <new.vsdreplay> | --compare-reads <replay.vsdreplay> [rounds]");
     return 2;
 }
 

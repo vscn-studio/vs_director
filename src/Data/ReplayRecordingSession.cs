@@ -99,7 +99,13 @@ internal sealed class ReplayRecordingSession(DirectorReplayDocument document) : 
             count++;
         }
 
-        internal DirectorReplayList<DirectorReplayActorSample> View() => new(count, Read, Search);
+        internal DirectorReplayList<DirectorReplayActorSample> View() => new(count, Read, Search, IndexedTime);
+
+        private double IndexedTime(int logical)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return TimeAt(logical).Seconds;
+        }
 
         internal DirectorReplayActorSample? ReadBeforeGap(double time, double minimumGap)
         {
