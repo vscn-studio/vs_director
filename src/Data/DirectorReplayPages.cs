@@ -28,6 +28,8 @@ public sealed class DirectorReplayPages
     private readonly object gate = new();
     public long ResidentBytes { get; private set; }
     public long PagesRead { get; private set; }
+    /// <summary>Compressed replay payload bytes read by page decoders. OS cache hits are included.</summary>
+    public long CompressedBytesRead { get; private set; }
     public long CacheHits { get; private set; }
     public bool PrefetchEnabled { get; set; } = true;
     private static readonly JsonSerializerOptions Options = new() { PropertyNameCaseInsensitive = true };
@@ -284,6 +286,7 @@ public sealed class DirectorReplayPages
         lock (gate)
         {
             PagesRead++;
+            CompressedBytesRead += entry.Bytes;
             if (cache.TryGetValue(entryName, out var existing)) return existing.Value;
             long bytes = Math.Max(1, entry.DecodedBytes * 3);
             while (ResidentBytes + bytes > CacheLimit && lru.Last is { } last)

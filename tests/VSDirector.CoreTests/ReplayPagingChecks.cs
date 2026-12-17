@@ -35,14 +35,20 @@ internal static class ReplayPagingChecks
             Require(loaded.Actors[0].Samples[12].X == track.Samples[12].X, "Reverse seek failed.");
             Require(loaded.Pages!.PagesRead == 2, "Random actor seek scanned intermediate pages.");
             long beforeSampling = loaded.Pages.PagesRead;
+            long beforeCompressedBytes = loaded.Pages.CompressedBytesRead;
             var sampled = new DirectorReplayActorSample();
             DirectorReplayMath.TrySample(loaded.Actors[0], 6401.5, sampled);
             DirectorReplayMath.TrySamplePosition(loaded.Actors[0], 6401.5, out var position);
             Require(Math.Abs(sampled.X - position.X) < 1e-12, "Indexed pose sampling disagrees with position sampling.");
             Require(loaded.Pages.PagesRead - beforeSampling == 1, "Timestamp search decoded unrelated actor pages.");
+            Require(loaded.Pages.CompressedBytesRead > beforeCompressedBytes,
+                "Compressed page bytes were not counted when the decoder read a page.");
             beforeSampling = loaded.Pages.PagesRead;
+            beforeCompressedBytes = loaded.Pages.CompressedBytesRead;
             for (int frame = 0; frame < 120; frame++) DirectorReplayMath.TrySample(loaded.Actors[0], 6401.5 + frame / 120d, sampled);
             Require(loaded.Pages.PagesRead == beforeSampling, "Repeated playback sampling thrashed the page cache.");
+            Require(loaded.Pages.CompressedBytesRead == beforeCompressedBytes,
+                "Cache hits counted compressed bytes that were not read again.");
             Require(loaded.Pages.BlockPositions.Single().Indices.Length == 10000, "Block position index lost history.");
             Require(loaded.WorldSnapshot.Chunks[0].SolidRuns[0].BlockId == 2 && loaded.WorldSnapshot.BlockEntities[0].Data.SequenceEqual(new byte[] {9, 8}), "Lazy baseline payload differs.");
             Require(loaded.Actors[0].InitialState.SequenceEqual(new byte[] {1, 2, 3}), "Lazy actor initial state differs.");

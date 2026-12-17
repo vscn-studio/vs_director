@@ -7,6 +7,7 @@ namespace VSDirector.Replay;
 internal sealed partial class DirectorReplayManager
 {
     private readonly Queue<ChunkKey> pendingInitialWorldCapture = new();
+    private readonly HashSet<ChunkKey> pendingInitialWorldCaptureKeys = new();
     private readonly HashSet<ChunkKey> initialWorldCaptureKeys = new();
     private readonly Queue<ChunkKey> pendingWorldCapture = new();
     private readonly HashSet<ChunkKey> pendingWorldCaptureKeys = new();
@@ -46,10 +47,9 @@ internal sealed partial class DirectorReplayManager
         {
             if (attempts > 0 && timer.Elapsed.TotalMilliseconds >= 4) break;
             ChunkKey key = pendingWorldCapture.Dequeue();
+            if (!pendingWorldCaptureKeys.Contains(key)) continue;
             attempts++;
-            pendingWorldCaptureKeys.Remove(key);
-            scheduledWorldCaptureCoordinates.Remove((key.X, key.Y, key.Z));
-            if (!recordingSnapshotChunks.ContainsKey(key)) CaptureRecordingChunk(key);
+            CaptureScheduledChunk(key, pendingWorldCaptureKeys, initial: false);
         }
     }
 
@@ -63,17 +63,9 @@ internal sealed partial class DirectorReplayManager
     private void DrainInitialWorldCaptureSynchronously()
     {
         while (pendingInitialWorldCapture.TryDequeue(out ChunkKey key))
-        {
-            initialWorldCaptureKeys.Remove(key);
-            scheduledWorldCaptureCoordinates.Remove((key.X, key.Y, key.Z));
-            if (!recordingSnapshotChunks.ContainsKey(key)) CaptureRecordingChunk(key);
-        }
+            CaptureScheduledChunk(key, pendingInitialWorldCaptureKeys, initial: true);
         while (pendingWorldCapture.TryDequeue(out ChunkKey key))
-        {
-            pendingWorldCaptureKeys.Remove(key);
-            scheduledWorldCaptureCoordinates.Remove((key.X, key.Y, key.Z));
-            if (!recordingSnapshotChunks.ContainsKey(key)) CaptureRecordingChunk(key);
-        }
+            CaptureScheduledChunk(key, pendingWorldCaptureKeys, initial: false);
     }
 
     private bool HasPendingWorldCapture
@@ -88,10 +80,9 @@ internal sealed partial class DirectorReplayManager
         {
             if (attempts > 0 && timer.Elapsed.TotalMilliseconds >= 4) break;
             ChunkKey key = pendingWorldCapture.Dequeue();
+            if (!pendingWorldCaptureKeys.Contains(key)) continue;
             attempts++;
-            pendingWorldCaptureKeys.Remove(key);
-            scheduledWorldCaptureCoordinates.Remove((key.X, key.Y, key.Z));
-            if (!recordingSnapshotChunks.ContainsKey(key)) CaptureRecordingChunk(key);
+            CaptureScheduledChunk(key, pendingWorldCaptureKeys, initial: false);
         }
     }
 
@@ -101,10 +92,27 @@ internal sealed partial class DirectorReplayManager
         {
             if (attempts > 0 && timer.Elapsed.TotalMilliseconds >= 4) break;
             ChunkKey key = pendingInitialWorldCapture.Dequeue();
+            if (!pendingInitialWorldCaptureKeys.Contains(key)) continue;
             attempts++;
-            initialWorldCaptureKeys.Remove(key);
-            scheduledWorldCaptureCoordinates.Remove((key.X, key.Y, key.Z));
+            CaptureScheduledChunk(key, pendingInitialWorldCaptureKeys, initial: true);
+        }
+    }
+
+    private void CaptureScheduledChunk(ChunkKey key, HashSet<ChunkKey> scheduledKeys, bool initial)
+    {
+        // An arrival notification can invalidate a pending initial baseline.
+        if (!scheduledKeys.Contains(key)) return;
+        // The membership flags determine both the initial timestamp and whether
+        // an already scheduled chunk may finish while recording is paused.
+        try
+        {
             if (!recordingSnapshotChunks.ContainsKey(key)) CaptureRecordingChunk(key);
+        }
+        finally
+        {
+            scheduledKeys.Remove(key);
+            if (initial) initialWorldCaptureKeys.Remove(key);
+            scheduledWorldCaptureCoordinates.Remove((key.X, key.Y, key.Z));
         }
     }
 
@@ -115,7 +123,7 @@ internal sealed partial class DirectorReplayManager
         if (recording is not { } active || !CaptureWorld || !ShouldTrackDirectBlockChanges
             || !WithinObservedCaptureWorld(active, position)) return;
         ChunkKey key = ChunkKey.FromBlock(BlockKey.From(position));
-        bool scheduledForSnapshot = initialWorldCaptureKeys.Contains(key) || pendingWorldCaptureKeys.Contains(key);
+        bool scheduledForSnapshot = pendingInitialWorldCaptureKeys.Contains(key) || pendingWorldCaptureKeys.Contains(key);
         if (recordingStopDrainPending && !scheduledForSnapshot) return;
         if (recordingPaused && !recordingStopDrainPending && !scheduledForSnapshot) return;
         CaptureRecordingChunk(key);
@@ -125,7 +133,7 @@ internal sealed partial class DirectorReplayManager
     {
         if (recording is not { } active
             || (recordingPaused && !recordingStopDrainPending
-                && !initialWorldCaptureKeys.Contains(key) && !pendingWorldCaptureKeys.Contains(key))
+                && !pendingInitialWorldCaptureKeys.Contains(key) && !pendingWorldCaptureKeys.Contains(key))
             || !CaptureWorld || applyingReplayState
             || key.Dimension != active.WorldSnapshot.Dimension || key.Y < 0
             || key.Y * 32 >= active.WorldSnapshot.MapSizeY) return false;
@@ -154,6 +162,7 @@ internal sealed partial class DirectorReplayManager
     private DirectorReplayWorldSnapshot BeginInitialWorldCapture(int radiusChunks, CameraPreset? cameraCenter)
     {
         pendingInitialWorldCapture.Clear();
+        pendingInitialWorldCaptureKeys.Clear();
         initialWorldCaptureKeys.Clear();
         DirectorReplayWorldSnapshot snapshot = DirectorReplayWorldCapture.CreateScheduledCapture(
             capi,
@@ -163,6 +172,7 @@ internal sealed partial class DirectorReplayManager
             {
                 ChunkKey key = new(chunkX, chunkY, chunkZ, target.Dimension);
                 pendingInitialWorldCapture.Enqueue(key);
+                pendingInitialWorldCaptureKeys.Add(key);
                 initialWorldCaptureKeys.Add(key);
                 scheduledWorldCaptureCoordinates.Add((chunkX, chunkY, chunkZ));
             });

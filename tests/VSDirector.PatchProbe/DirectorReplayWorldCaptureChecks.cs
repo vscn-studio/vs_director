@@ -69,7 +69,8 @@ internal static class DirectorReplayWorldCaptureChecks
         Set("capi", api); Set("game", game); Set("controller", controller);
         Set("config", new DirectorConfig { ReplayCaptureWorld = true, ReplaySnapshotRadiusChunks = 0 });
         foreach (string field in new[] { "recordingSnapshotChunks", "recordingBlockEntities", "recordingBlockStates",
-            "pendingBlockChanges", "pausedBlockChanges", "pendingInitialWorldCapture", "initialWorldCaptureKeys",
+            "pendingBlockChanges", "pausedBlockChanges", "pendingInitialWorldCapture", "pendingInitialWorldCaptureKeys",
+            "initialWorldCaptureKeys",
             "pendingWorldCapture", "pendingWorldCaptureKeys", "recordingSnapshotChunkCoordinates",
             "scheduledWorldCaptureCoordinates" }) Init(field);
         var initialSnapshot = (DirectorReplayWorldSnapshot)Call("BeginInitialWorldCapture", 0, null)!;
@@ -84,7 +85,9 @@ internal static class DirectorReplayWorldCaptureChecks
             throw new Exception("Initial snapshot queue did not prioritize the player chunk");
         initialQueue.GetType().GetMethod("Clear")!.Invoke(initialQueue, null);
         object initialKeys = AccessTools.Field(type, "initialWorldCaptureKeys").GetValue(manager)!;
+        object pendingInitialKeys = AccessTools.Field(type, "pendingInitialWorldCaptureKeys").GetValue(manager)!;
         initialKeys.GetType().GetMethod("Clear")!.Invoke(initialKeys, null);
+        pendingInitialKeys.GetType().GetMethod("Clear")!.Invoke(pendingInitialKeys, null);
         object scheduledCoordinates = AccessTools.Field(type, "scheduledWorldCaptureCoordinates").GetValue(manager)!;
         scheduledCoordinates.GetType().GetMethod("Clear")!.Invoke(scheduledCoordinates, null);
         var doc = new DirectorReplayDocument { DurationSeconds = 20, WorldSnapshot = new()
@@ -117,6 +120,61 @@ internal static class DirectorReplayWorldCaptureChecks
             int[] initialCells = NewChunk(15999,3,15993);
             int initialIndex = 3 * 1024 + 2 * 32 + 6;
             initialCells[initialIndex] = 1;
+            MethodInfo advanceInitial = AccessTools.Method(type, "CaptureInitialWorldChunks", Type.EmptyTypes);
+            DirectorReplayWorldSnapshot ScheduleInitial(bool paused, bool stopping = false)
+            {
+                Init("recordingSnapshotChunks");
+                Init("recordingSnapshotChunkCoordinates");
+                var snapshot = (DirectorReplayWorldSnapshot)Call("BeginInitialWorldCapture", 0, null)!;
+                Set("recording", new DirectorReplayDocument { WorldSnapshot = snapshot });
+                Set("recordingElapsedSeconds", 5d);
+                Set("nextWorldCaptureScan", 100d);
+                Set("recordingPaused", paused);
+                Set("recordingStopDrainPending", stopping);
+                return snapshot;
+            }
+
+            void CheckInitialDrain(bool paused, bool stopping, bool synchronous)
+            {
+                var snapshot = ScheduleInitial(paused, stopping);
+                if (synchronous) Call("DrainInitialWorldCaptureSynchronously");
+                else if (stopping) Call("CaptureStopDrainWorldChunks");
+                else if (paused) advanceInitial.Invoke(manager, null);
+                else Call("CaptureAdditionalWorldChunks");
+                if (snapshot.Chunks.Count != 1 || snapshot.Chunks[0].CapturedAtSeconds != 0
+                    || DirectorReplayChunkCodec.Decode(snapshot.Chunks[0].SolidRuns, 32768)[initialIndex] != 1)
+                    throw new Exception($"Initial baseline lost on dequeue (paused={paused}, stopping={stopping}, synchronous={synchronous})");
+                Call("DrainInitialWorldCaptureSynchronously");
+                if (snapshot.Chunks.Count != 1 || ((IEnumerable)initialKeys).Cast<object>().Any()
+                    || ((IEnumerable)pendingInitialKeys).Cast<object>().Any()
+                    || ((IEnumerable)scheduledCoordinates).Cast<object>().Any())
+                    throw new Exception("An initial baseline was duplicated or left scheduled after draining");
+            }
+
+            CheckInitialDrain(paused: false, stopping: false, synchronous: false);
+            CheckInitialDrain(paused: true, stopping: false, synchronous: false);
+            CheckInitialDrain(paused: true, stopping: true, synchronous: false);
+            CheckInitialDrain(paused: true, stopping: false, synchronous: true);
+
+            var arrived = ScheduleInitial(paused: false);
+            Call("ObserveServerRecordingChunkLoad", 15999, 3, 15993);
+            Call("DrainInitialWorldCaptureSynchronously");
+            if (arrived.Chunks.Single().CapturedAtSeconds != 5)
+                throw new Exception("A late server chunk was backdated to the initial baseline");
+
+            var pausedArrival = ScheduleInitial(paused: true);
+            Call("ObserveServerRecordingChunkLoad", 15999, 3, 15993);
+            if (pausedArrival.Chunks.Count != 0 || !((IEnumerable)pendingInitialKeys).Cast<object>().Any())
+                throw new Exception("A paused late arrival was captured inline or its queued work was lost");
+            advanceInitial.Invoke(manager, null);
+            if (pausedArrival.Chunks.Single().CapturedAtSeconds != 5
+                || ((IEnumerable)pendingInitialKeys).Cast<object>().Any())
+                throw new Exception("A paused late arrival was not captured later with its actual frozen time");
+
+            Set("recordingPaused", false);
+            Set("recordingElapsedSeconds", 5d);
+            Set("nextWorldCaptureScan", 0d);
+            Init("recordingSnapshotChunkCoordinates");
             var initialDocument = new DirectorReplayDocument { WorldSnapshot = initialSnapshot };
             Set("recording", initialDocument);
             Init("recordingSnapshotChunks");
@@ -126,12 +184,17 @@ internal static class DirectorReplayWorldCaptureChecks
             object centerKey = chunkKeyConstructor.Invoke([15999, 3, 15993, 0]);
             object firstWriteInitialKeys = AccessTools.Field(type, "initialWorldCaptureKeys").GetValue(manager)!;
             firstWriteInitialKeys.GetType().GetMethod("Add")!.Invoke(firstWriteInitialKeys, [centerKey]);
+            object firstWritePendingInitialKeys = AccessTools.Field(type, "pendingInitialWorldCaptureKeys").GetValue(manager)!;
+            firstWritePendingInitialKeys.GetType().GetMethod("Add")!.Invoke(firstWritePendingInitialKeys, [centerKey]);
+            scheduledCoordinates.GetType().GetMethod("Add")!.Invoke(scheduledCoordinates, [(15999, 3, 15993)]);
             Call("CaptureBlockBeforeChange", new BlockPos(15999 * 32 + 6, 3 * 32 + 3, 15993 * 32 + 2, 0));
             if (initialDocument.WorldSnapshot.Chunks.Single().CapturedAtSeconds != 0
                 || DirectorReplayChunkCodec.Decode(initialDocument.WorldSnapshot.Chunks[0].SolidRuns, 32768)[initialIndex] != 1)
                 throw new Exception("A first-write hook did not preserve the initial chunk at time zero");
             Set("recording", null);
             firstWriteInitialKeys.GetType().GetMethod("Clear")!.Invoke(firstWriteInitialKeys, null);
+            firstWritePendingInitialKeys.GetType().GetMethod("Clear")!.Invoke(firstWritePendingInitialKeys, null);
+            scheduledCoordinates.GetType().GetMethod("Clear")!.Invoke(scheduledCoordinates, null);
             Set("recording", doc);
             Init("recordingSnapshotChunks");
             AccessTools.Field(type, "recordingSnapshotChunkCoordinates").GetValue(manager)!.GetType()

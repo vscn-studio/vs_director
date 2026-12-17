@@ -355,7 +355,15 @@ internal sealed partial class DirectorReplayManager : IDisposable
         {
             int dimension = active.WorldSnapshot.Dimension;
             var key = new ChunkKey(x, y - dimension * GlobalConstants.DimensionSizeInChunks, z, dimension);
-            if (WithinObservedCaptureWorld(active, new BlockPos(key.X * 32, key.Y * 32, key.Z * 32, dimension)))
+            // An initially scheduled coordinate can receive its first chunk (or a
+            // replacement) later. That terrain was only observed at this time.
+            bool wasPendingInitial = pendingInitialWorldCaptureKeys.Contains(key);
+            // Keep the queued work item, but do not backdate terrain that arrived
+            // after recording began.
+            initialWorldCaptureKeys.Remove(key);
+            if (recordingPaused || recordingStopDrainPending) return;
+            if (wasPendingInitial
+                || WithinObservedCaptureWorld(active, new BlockPos(key.X * 32, key.Y * 32, key.Z * 32, dimension)))
                 CaptureRecordingChunk(key);
         }
     }
@@ -1908,6 +1916,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
         StopPlayback();
         pendingInitialWorldCapture.Clear();
+        pendingInitialWorldCaptureKeys.Clear();
         initialWorldCaptureKeys.Clear();
         pendingWorldCapture.Clear();
         pendingWorldCaptureKeys.Clear();
@@ -1944,6 +1953,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
             catch (Exception exception)
             {
                 pendingInitialWorldCapture.Clear();
+                pendingInitialWorldCaptureKeys.Clear();
                 initialWorldCaptureKeys.Clear();
                 scheduledWorldCaptureCoordinates.Clear();
                 capi.Logger.Error("VS Director: client world snapshot failed; actor capture will continue: {0}", exception);
@@ -6749,7 +6759,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
         BlockKey key = BlockKey.From(position);
         ChunkKey observedChunk = ChunkKey.FromBlock(key);
-        if ((initialWorldCaptureKeys.Contains(observedChunk) || pendingWorldCaptureKeys.Contains(observedChunk))
+        if ((pendingInitialWorldCaptureKeys.Contains(observedChunk) || pendingWorldCaptureKeys.Contains(observedChunk))
             && !recordingSnapshotChunks.ContainsKey(observedChunk))
         {
             CaptureRecordingChunk(observedChunk);
@@ -11507,6 +11517,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
         pausedBlockResyncBatches.Clear();
         recordingSnapshotChunks.Clear();
         pendingInitialWorldCapture.Clear();
+        pendingInitialWorldCaptureKeys.Clear();
         initialWorldCaptureKeys.Clear();
         scheduledWorldCaptureCoordinates.Clear();
         recordingStopDrainPending = false;
