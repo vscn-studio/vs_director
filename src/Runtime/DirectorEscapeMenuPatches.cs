@@ -49,6 +49,8 @@ internal static class DirectorEscapeMenuComposePatch
         if (DirectorEscapeMenuRuntime.Owner is not { } owner || dialog.SingleComposer is not { } menu
             || menu.DialogName != "escapemenu") return;
         RemoveWindow(dialog);
+        DirectorEscapeMenuRuntime.Dialog = dialog;
+        if (DirectorPauseControls.RowCount(owner) == 0) return;
         var api = menu.Api;
         double height = WindowHeight(owner);
         double width = DirectorPauseControls.WindowWidth;
@@ -68,7 +70,6 @@ internal static class DirectorEscapeMenuComposePatch
         composer.AddInteractiveElement(controls, "controls");
         composer.EndChildElements().Compose(false);
         dialog.Composers[SideWindowKey] = composer;
-        DirectorEscapeMenuRuntime.Dialog = dialog;
     }
 
     internal static void RemoveWindow(GuiDialog dialog)

@@ -44,13 +44,12 @@ public static class DirectorPermissions
 {
     public const string AdminRoleCode = "admin";
 
-    public static readonly DirectorPermission DefaultPlayerPermissions
-        = DirectorPermission.OffscreenCurrentView;
-
     // Local tools can operate on data already received by the client. These
     // permissions never authorize server-side chunk loading or player changes.
     public static readonly DirectorPermission ClientOnlyPermissions
         = DirectorPermission.All & ~(DirectorPermission.RemoteChunkAccess | DirectorPermission.ActorRecording);
+
+    public static readonly DirectorPermission DefaultPlayerPermissions = ClientOnlyPermissions;
 
     public static readonly IReadOnlyList<DirectorPermissionDefinition> Definitions =
         new[]

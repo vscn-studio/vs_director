@@ -332,7 +332,7 @@ internal sealed partial class DirectorSettingsDialog
             if (ImGui.Button(Lang.Get("vsdirector:back"))) { permissionMember = null; return; }
             ImGui.SameLine();
             ImGui.Text(member.PlayerName);
-            DirectorPermission inherited = DirectorPermissions.Sanitize(member.InheritedMask) | DirectorPermissions.DefaultPlayerPermissions;
+            DirectorPermission inherited = DirectorPermissions.Sanitize(member.InheritedMask);
             foreach (DirectorPermissionDefinition definition in DirectorPermissions.Definitions)
             {
                 bool inheritedFlag = (inherited & definition.Permission) != 0;
@@ -361,7 +361,7 @@ internal sealed partial class DirectorSettingsDialog
             else if (ImGui.SmallButton(Lang.Get("vsdirector:permissions-settings") + "##" + item.PlayerUid))
             {
                 permissionMember = item;
-                permissionDraftMask = DirectorPermissions.Sanitize(item.AssignedMask);
+                permissionDraftMask = DirectorPermissions.Sanitize(item.AssignedMask | item.EnabledByDefaultMask);
             }
             ImGui.TextWrapped(string.Join(" · ", DirectorPermissions.Definitions.Where(d => (DirectorPermissions.Sanitize(item.PermissionMask) & d.Permission) != 0).Select(d => Lang.Get(d.NameLanguageKey))));
         }

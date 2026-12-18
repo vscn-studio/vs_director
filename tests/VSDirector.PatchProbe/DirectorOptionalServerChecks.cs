@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using HarmonyLib;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
+using Vintagestory.API.Server;
 using VSDirector;
 using VSDirector.Data;
 using VSDirector.Networking;
@@ -77,9 +78,10 @@ internal static class DirectorOptionalServerChecks
         Check(Flag("IsKnown") && !Flag("IsClientOnly") && Has(DirectorPermission.ReplayCapture)
             && !Has(DirectorPermission.FreeCamera), "Server permissions were not applied");
         snapshotHandler.DynamicInvoke(new DirectorPermissionSnapshot());
-        Check(!Has(DirectorPermission.ReplayCapture), "Revoked server permission remained granted");
+        Check(!Has(DirectorPermission.ReplayCapture) && !Has(DirectorPermission.OffscreenCurrentView),
+            "Revoked server permission remained granted");
         var bothOutlines = DirectorPermission.ModelOutlines | DirectorPermission.ThroughWallOutlines;
-        Check(!Has(DirectorPermission.ModelOutlines) && !Has(DirectorPermission.ThroughWallOutlines), "Default player received outlines");
+        Check(!Has(DirectorPermission.ModelOutlines) && !Has(DirectorPermission.ThroughWallOutlines), "Explicitly restricted player received outlines");
         snapshotHandler.DynamicInvoke(new DirectorPermissionSnapshot { PermissionMask = (long)bothOutlines });
         Check(Has(bothOutlines), "Server outline grants were lost");
         snapshotHandler.DynamicInvoke(new DirectorPermissionSnapshot { PermissionMask = (long)DirectorPermission.ModelOutlines });
@@ -90,6 +92,10 @@ internal static class DirectorOptionalServerChecks
         Call(permission, "RequestSnapshot");
         Check(!Flag("IsClientOnly") && !Has(DirectorPermission.ReplayCapture), "Lost channel bypassed existing server restrictions");
 
+        Call(permission, "Reset");
+        Call(permission, "Tick");
+        Check(Flag("IsClientOnly") && Has(DirectorPermissions.ClientOnlyPermissions),
+            "Explicitly client-only channel did not unlock all local features");
         Call(permission, "Reset");
         int before = sent.Count;
         // Vintage Story 1.22.7 finishes its handshake even when the server does not advertise Director.
@@ -113,7 +119,6 @@ internal static class DirectorOptionalServerChecks
         var controls = typeof(VSDirectorModSystem).Assembly.GetType("VSDirector.Gui.DirectorPauseControls", true)!;
         Check((int)AccessTools.Method(controls, "RowCount").Invoke(null, [owner])! == 4,
             "Pause menu must expose recording, offscreen rendering, camera creation and free camera");
-        Check((bool)Call(owner, "EnsureDirectorAccess", new object?[] { null })!, "Local cameras still wait for remote chunk authorization");
 
         Call(permission, "Reset");
         state = EnumChannelState.Connected;
@@ -121,13 +126,30 @@ internal static class DirectorOptionalServerChecks
         Call(permission, "RequestSnapshot");
         Check(!Flag("IsClientOnly") && !Flag("IsKnown") && !Has(DirectorPermission.ReplayCapture),
             "Changing servers retained local permissions before synchronization");
+        snapshotHandler.DynamicInvoke(new DirectorPermissionSnapshot());
+        Check((int)AccessTools.Method(controls, "RowCount").Invoke(null, [owner])! == 0,
+            "Disabled local features remained on the pause menu");
+        snapshotHandler.DynamicInvoke(new DirectorPermissionSnapshot { PermissionMask = (long)DirectorPermissions.ClientOnlyPermissions });
+        Check(!Flag("IsClientOnly") && Has(DirectorPermissions.ClientOnlyPermissions)
+            && !Has(DirectorPermission.RemoteChunkAccess), "Default modded server access requires remote chunks");
         snapshotHandler.DynamicInvoke(new DirectorPermissionSnapshot { IsAdmin = true });
         Check(Flag("IsAdmin") && Has(DirectorPermission.RemoteChunkAccess), "Server administrator permissions were lost");
 
-        using var anchor = (IDisposable)Activator.CreateInstance(TypeOf("DirectorAnchorClient"), api, (Action<DirectorAnchorStatus>)(_ => { }))!;
+        Call(permission, "Update", "member", DirectorPermissions.ClientOnlyPermissions & ~DirectorPermission.FreeCamera);
+        CheckServerPermissions((DirectorPermissionRequest)sent[^1]);
+
+        bool remote = false;
+        using var anchor = (IDisposable)Activator.CreateInstance(TypeOf("DirectorAnchorClient"), api,
+            (Action<DirectorAnchorStatus>)(_ => { }), (Func<bool>)(() => remote))!;
         using var preload = (IDisposable)Activator.CreateInstance(TypeOf("DirectorChunkPreloadClient"), api)!;
         var plan = new DirectorReplayPreloadPlan([], [], [new(1, 2, 0)], 0, false);
         var pose = new CameraPreset { X = 32, Y = 100, Z = 64 };
+        before = sent.Count;
+        Call(anchor, "RequestAccess");
+        Call(anchor, "OnStatus", new DirectorAnchorStatus { Allowed = true });
+        Call(anchor, "Update", pose, true, null, null, null, 1, false);
+        Check(sent.Count == before, "Local camera requested remote chunks without permission");
+        remote = true;
         Call(anchor, "OnStatus", new DirectorAnchorStatus { Allowed = true });
         Call(anchor, "Update", pose, true, null, null, null, 1, false);
         Call(preload, "Update", Guid.NewGuid(), plan);
@@ -204,6 +226,110 @@ internal static class DirectorOptionalServerChecks
         Call(preload, "Update", Guid.NewGuid(), plan);
         Check(sent.Count == before, "Server requests were sent in client-only mode or during disconnect");
         Console.WriteLine("PASS optional server supports local tools, preserves server permissions and suppresses disconnected requests");
+    }
+
+    private static void CheckServerPermissions(DirectorPermissionRequest disableCamera)
+    {
+        var serverType = typeof(VSDirectorModSystem).Assembly.GetType("VSDirector.Networking.DirectorPermissionServer", true)!;
+        var grants = new HashSet<string>();
+        IServerPlayer Player(string uid) => ProbeDispatchProxy.Create<IServerPlayer>((method, args) => method.Name switch
+        {
+            "get_PlayerUID" or "get_PlayerName" => uid,
+            "HasPrivilege" => uid == "admin" || grants.Contains((string)args![0]!),
+            _ => ProbeDispatchProxy.DefaultValue(method.ReturnType)
+        });
+        var member = Player("member");
+        var admin = Player("admin");
+        var members = new Dictionary<string, IServerPlayerData>
+        {
+            ["member"] = ProbeDispatchProxy.Create<IServerPlayerData>((m, _) => ProbeDispatchProxy.DefaultValue(m.ReturnType))
+        };
+        var data = ProbeDispatchProxy.Create<IPlayerDataManager>((m, args) => m.Name switch
+        {
+            "get_PlayerDataByUid" => members,
+            "GetPlayerDataByUid" => members.GetValueOrDefault((string)args![0]!),
+            _ => ProbeDispatchProxy.DefaultValue(m.ReturnType)
+        });
+        var privileges = ProbeDispatchProxy.Create<IPermissionManager>((m, _) => ProbeDispatchProxy.DefaultValue(m.ReturnType));
+        var events = ProbeDispatchProxy.Create<IServerEventAPI>((m, _) => ProbeDispatchProxy.DefaultValue(m.ReturnType));
+        var world = ProbeDispatchProxy.Create<IServerWorldAccessor>((m, _) =>
+            m.Name == "PlayerByUid" ? member : ProbeDispatchProxy.DefaultValue(m.ReturnType));
+        var packets = new List<DirectorPermissionSnapshot>();
+        IServerNetworkChannel? channel = null;
+        channel = ProbeDispatchProxy.Create<IServerNetworkChannel>((m, args) =>
+        {
+            if (m.Name == "SetMessageHandler") return channel;
+            if (m.Name == "SendPacket") packets.Add((DirectorPermissionSnapshot)args![0]!);
+            return ProbeDispatchProxy.DefaultValue(m.ReturnType);
+        });
+        var network = ProbeDispatchProxy.Create<IServerNetworkAPI>((m, _) =>
+            m.Name == "GetChannel" ? channel : ProbeDispatchProxy.DefaultValue(m.ReturnType));
+        var store = new DirectorPermissionStoreDocument();
+        var api = ProbeDispatchProxy.Create<ICoreServerAPI>((m, args) =>
+        {
+            if (m.Name == "StoreModConfig") store = (DirectorPermissionStoreDocument)args![0]!;
+            return m.Name switch
+            {
+                "LoadModConfig" => store,
+                "get_Permissions" => privileges,
+                "get_Event" => events,
+                "get_Network" => network,
+                "get_World" => world,
+                "get_PlayerData" => data,
+                _ => ProbeDispatchProxy.DefaultValue(m.ReturnType)
+            };
+        });
+        IDisposable Start(DirectorServerConfig config) => (IDisposable)Activator.CreateInstance(serverType, api, config)!;
+        bool Has(IDisposable server, DirectorPermission mask)
+            => (bool)AccessTools.Method(serverType, "Has").Invoke(server, [member, mask])!;
+        void Request(IDisposable server, IServerPlayer sender, DirectorPermissionRequest request)
+            => AccessTools.Method(serverType, "OnRequest").Invoke(server, [sender, request]);
+
+        DirectorPermission local = DirectorPermissions.ClientOnlyPermissions;
+        const DirectorPermission remote = DirectorPermission.RemoteChunkAccess;
+        using (var server = Start(new()))
+        {
+            Check(Has(server, local) && !Has(server, remote) && !Has(server, DirectorPermission.ActorRecording),
+                "Default server grants are not limited to local tools");
+            Request(server, member, disableCamera);
+            Check(packets[^1].Error == "permission" && Has(server, local), "Non-admin modified player permissions");
+            Request(server, admin, disableCamera);
+            var row = packets[^1].Members.Single();
+            var expected = (long)(local & ~DirectorPermission.FreeCamera);
+            Check(packets[^2].PermissionMask == expected && row.PermissionMask == expected
+                && row.InheritedMask == 0 && row.EnabledByDefaultMask == expected,
+                "Roster and online member did not receive the same editable local permissions");
+        }
+        using (var server = Start(new()))
+        {
+            Check(!Has(server, DirectorPermission.FreeCamera) && Has(server, DirectorPermission.ReplayCapture),
+                "Per-player restriction did not survive server restart");
+            Request(server, admin, new DirectorPermissionRequest
+            {
+                Action = (int)DirectorPermissionRequestAction.Update,
+                PlayerUid = "member", PermissionMask = (long)local
+            });
+            Check(Has(server, local) && store.Players.Count == 0, "Restoring local defaults left a restriction");
+        }
+        store.Players["member"] = new DirectorPermissionStoreEntry { PermissionMask = (long)remote };
+        using (var server = Start(new()))
+            Check(Has(server, local | remote), "Existing server grants replaced the local defaults");
+        using (var server = Start(new() { AllowClientOnlyFeaturesByDefault = false }))
+        {
+            Check(Has(server, remote) && !Has(server, DirectorPermission.OffscreenCurrentView),
+                "Restrictive policy ignored or overwrote explicit grants");
+            grants.Add(DirectorPermissions.PrivilegeCode(DirectorPermission.ReplayCapture));
+            Check(Has(server, remote | DirectorPermission.ReplayCapture), "Role grant and player grant did not combine");
+            Request(server, admin, new DirectorPermissionRequest
+            {
+                Action = (int)DirectorPermissionRequestAction.Update,
+                PlayerUid = "member", PermissionMask = (long)DirectorPermission.FreeCamera
+            });
+            Check(Has(server, DirectorPermission.FreeCamera) && !Has(server, remote)
+                && packets[^1].Members.Single().InheritedMask == (long)DirectorPermission.ReplayCapture,
+                "Explicit local exception or inherited role permission was lost");
+        }
+        Console.WriteLine("PASS server defaults, per-player restrictions, persistence, legacy grants and role overrides");
     }
 
     private static void Check(bool condition, string message)

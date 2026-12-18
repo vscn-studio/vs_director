@@ -8274,6 +8274,7 @@ try
         {
             Action = (int)DirectorPermissionRequestAction.Update,
             PlayerUid = "permission-player",
+            DisabledClientMask = (long)DirectorPermission.FreeCamera,
             PermissionMask = (long)(DirectorPermission.CameraLibrary | DirectorPermission.ReplayPlayback)
         },
         new DirectorPermissionMemberDto
@@ -8293,6 +8294,7 @@ try
                 {
                     PlayerUid = "permission-player",
                     PlayerName = "Permission Player",
+                    EnabledByDefaultMask = (long)DirectorPermissions.ClientOnlyPermissions,
                     RoleCode = "suplayer"
                 }
             }
@@ -8365,13 +8367,15 @@ try
         if (message is DirectorPermissionRequest permissionRequest
             && clone is DirectorPermissionRequest clonedPermissionRequest
             && (permissionRequest.PlayerUid != clonedPermissionRequest.PlayerUid
-                || permissionRequest.PermissionMask != clonedPermissionRequest.PermissionMask))
+                || permissionRequest.PermissionMask != clonedPermissionRequest.PermissionMask
+                || permissionRequest.DisabledClientMask != clonedPermissionRequest.DisabledClientMask))
         {
             throw new InvalidOperationException("Permission update request did not round trip.");
         }
         if (message is DirectorPermissionSnapshot permissionSnapshot
             && clone is DirectorPermissionSnapshot clonedPermissionSnapshot
             && (clonedPermissionSnapshot.Members.Count != permissionSnapshot.Members.Count
+                || clonedPermissionSnapshot.Members[0].EnabledByDefaultMask != permissionSnapshot.Members[0].EnabledByDefaultMask
                 || clonedPermissionSnapshot.Members[0].PlayerUid
                     != permissionSnapshot.Members[0].PlayerUid))
         {

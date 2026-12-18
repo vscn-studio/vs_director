@@ -27,7 +27,6 @@ internal sealed class DirectorPermissionClient
     public bool IsAdmin { get; private set; }
 
     public DirectorPermission Permissions { get; private set; }
-        = DirectorPermissions.DefaultPlayerPermissions;
 
     public IReadOnlyList<DirectorPermissionMemberDto> Members { get; private set; }
         = Array.Empty<DirectorPermissionMemberDto>();
@@ -75,7 +74,8 @@ internal sealed class DirectorPermissionClient
         {
             Action = (int)DirectorPermissionRequestAction.Update,
             PlayerUid = playerUid,
-            PermissionMask = (long)(permissions & DirectorPermission.All)
+            PermissionMask = (long)(permissions & DirectorPermission.All),
+            DisabledClientMask = (long)(DirectorPermissions.ClientOnlyPermissions & ~permissions)
         });
     }
 
@@ -86,7 +86,7 @@ internal sealed class DirectorPermissionClient
         IsAdmin = false;
         serverChannelSeen = false;
         nextRefreshMs = 0;
-        Permissions = DirectorPermissions.DefaultPlayerPermissions;
+        Permissions = DirectorPermission.None;
         Members = Array.Empty<DirectorPermissionMemberDto>();
     }
 
@@ -97,8 +97,7 @@ internal sealed class DirectorPermissionClient
         IsAdmin = snapshot.IsAdmin;
         Permissions = snapshot.IsAdmin
             ? DirectorPermission.All
-            : DirectorPermissions.Sanitize(snapshot.PermissionMask)
-                | DirectorPermissions.DefaultPlayerPermissions;
+            : DirectorPermissions.Sanitize(snapshot.PermissionMask);
         Members = snapshot.IsAdmin
             ? snapshot.Members.ToArray()
             : Array.Empty<DirectorPermissionMemberDto>();

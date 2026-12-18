@@ -41,6 +41,9 @@ public sealed class DirectorPermissionRequest
 
     [ProtoMember(3)]
     public long PermissionMask;
+
+    [ProtoMember(4)]
+    public long DisabledClientMask;
 }
 
 [ProtoContract]
@@ -64,6 +67,7 @@ public sealed class DirectorPermissionMemberDto
 {
     [ProtoMember(8)] public long AssignedMask;
     [ProtoMember(9)] public long InheritedMask;
+    [ProtoMember(10)] public long EnabledByDefaultMask;
     [ProtoMember(1)]
     public string PlayerUid = string.Empty;
 

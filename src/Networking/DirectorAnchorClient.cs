@@ -11,6 +11,7 @@ internal sealed class DirectorAnchorClient : IDisposable
     private readonly ICoreClientAPI capi;
     private readonly IClientNetworkChannel channel;
     private readonly Action<DirectorAnchorStatus> statusHandler;
+    private readonly Func<bool> hasRemoteAccess;
 
     private bool anchorActive;
     private int lastChunkX = int.MinValue;
@@ -25,10 +26,11 @@ internal sealed class DirectorAnchorClient : IDisposable
     private bool lastCompactWindow;
     private long lastSentMs;
 
-    public DirectorAnchorClient(ICoreClientAPI capi, Action<DirectorAnchorStatus> statusHandler)
+    public DirectorAnchorClient(ICoreClientAPI capi, Action<DirectorAnchorStatus> statusHandler, Func<bool> hasRemoteAccess)
     {
         this.capi = capi;
         this.statusHandler = statusHandler;
+        this.hasRemoteAccess = hasRemoteAccess;
         channel = capi.Network.GetChannel(DirectorNetwork.ChannelName)
             .SetMessageHandler<DirectorAnchorStatus>(OnStatus);
     }
@@ -43,7 +45,7 @@ internal sealed class DirectorAnchorClient : IDisposable
     {
         AccessKnown = false;
         AccessAllowed = false;
-        if (!channel.Connected) return;
+        if (!channel.Connected || !hasRemoteAccess()) return;
         channel.SendPacket(new DirectorAnchorRequest { Active = false });
         lastSentMs = capi.ElapsedMilliseconds;
     }
@@ -76,7 +78,7 @@ internal sealed class DirectorAnchorClient : IDisposable
         int? radiusOverrideChunks = null,
         bool compactWindow = false)
     {
-        if (!channel.Connected || !active || pose is null)
+        if (!channel.Connected || !active || pose is null || !hasRemoteAccess())
         {
             StopAnchor();
             return;
@@ -207,6 +209,7 @@ internal sealed class DirectorAnchorClient : IDisposable
 
     private void OnStatus(DirectorAnchorStatus status)
     {
+        if (!hasRemoteAccess()) return;
         AccessKnown = true;
         AccessAllowed = status.Allowed || status.MessageCode == "invalid-anchor";
         ServerMaxRadiusChunks = Math.Max(1, status.MaxRadiusChunks);

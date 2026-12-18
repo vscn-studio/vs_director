@@ -129,11 +129,9 @@ public sealed partial class VSDirectorModSystem : ModSystem
     private string workflowMultiViewFinalStatus = string.Empty;
     private readonly Dictionary<Guid, WorkflowMultiViewFollowState> workflowMultiViewFollowStates = new();
     private long tickListenerId = -1;
-    private bool accessAttempted;
     private bool recordingInputLock;
     private bool replayInputLock;
     private bool automaticReplayRecording;
-    private bool automaticReplayAuthorizationPending;
     private ReplaySavePurpose pendingReplaySavePurpose;
     private Action? pendingAutomaticReplayAction;
     private ActiveTakeCapture? activeTakeCapture;
@@ -199,14 +197,13 @@ public sealed partial class VSDirectorModSystem : ModSystem
     internal bool IsDirectorAdmin => permissionClient?.IsAdmin == true;
 
     internal bool IsClientOnly => permissionClient?.IsClientOnly == true;
-    internal DirectorPermission PermissionsForPauseMenu => permissionClient?.Permissions ?? DirectorPermissions.DefaultPlayerPermissions;
+    internal DirectorPermission PermissionsForPauseMenu => permissionClient?.Permissions ?? DirectorPermission.None;
 
     internal IReadOnlyList<DirectorPermissionMemberDto> PermissionMembers
         => permissionClient?.Members ?? Array.Empty<DirectorPermissionMemberDto>();
 
     internal bool HasPermission(DirectorPermission permission)
-        => permissionClient?.Has(permission)
-            ?? permission == DirectorPermission.OffscreenCurrentView;
+        => permissionClient?.Has(permission) == true;
 
     internal bool HasWorkspacePermission => new[]
     {
@@ -1315,7 +1312,7 @@ public sealed partial class VSDirectorModSystem : ModSystem
     internal bool CanStartLiveOffscreen => liveOffscreenState == LiveOffscreenRecordingState.Idle;
 
     internal bool CanStartEscapeMenuLiveOffscreen
-        => HasPermission(DirectorPermission.OffscreenCurrentView)
+        => (HasPermission(DirectorPermission.OffscreenCurrentView) || HasPermission(DirectorPermission.OffscreenSavedSources))
             && IsWorldReady
             && liveOffscreenState == LiveOffscreenRecordingState.Idle
             && !OffscreenCaptureBusy
@@ -1507,7 +1504,8 @@ public sealed partial class VSDirectorModSystem : ModSystem
         liveWorkflowRunner = new DirectorLiveWorkflowRunner(ApplyTimedRecordingTrack);
         DirectorLiveWorkflowRuntime.Runner = liveWorkflowRunner;
         permissionClient = new DirectorPermissionClient(api, OnPermissionSnapshot);
-        anchorClient = new DirectorAnchorClient(api, OnAnchorStatus);
+        anchorClient = new DirectorAnchorClient(api, OnAnchorStatus,
+            () => HasPermission(DirectorPermission.RemoteChunkAccess));
         DirectorBlockSoundRelay.Attach(api);
         chunkPreloadClient = new DirectorChunkPreloadClient(api);
         pathPreview = new DirectorPathPreviewRenderer(
@@ -1566,9 +1564,10 @@ public sealed partial class VSDirectorModSystem : ModSystem
         DirectorAnchorChunkUnloadPatch.TryPatch(serverHarmony, api.Logger);
         DirectorAnchorEntityTrackingPatch.TryPatch(serverHarmony, api.Logger);
         DirectorAnchorSoundBroadcastPatch.TryPatch(serverHarmony, api.Logger);
-        permissionServer = new DirectorPermissionServer(api);
+        var serverConfig = DirectorServerConfig.Load(api);
+        permissionServer = new DirectorPermissionServer(api, serverConfig);
         performanceServer = new DirectorPerformanceServer(api, permissionServer);
-        anchorServer = new DirectorAnchorServer(api, permissionServer);
+        anchorServer = new DirectorAnchorServer(api, permissionServer, serverConfig);
     }
 
     public override void Dispose()
@@ -2161,12 +2160,6 @@ public sealed partial class VSDirectorModSystem : ModSystem
             return false;
         }
 
-        if (!EnsureDirectorAccess(out error))
-        {
-            Show(error);
-            return false;
-        }
-
         CameraPreset? camera = library!.Find(id);
         if (camera == null)
         {
@@ -2377,7 +2370,7 @@ public sealed partial class VSDirectorModSystem : ModSystem
     internal bool TryPreviewPathPose(CameraPath path, double timeSeconds, out string message)
     {
         ArgumentNullException.ThrowIfNull(path);
-        message = string.Empty;
+        if (!EnsurePermission(DirectorPermission.PathLibrary, out message)) return false;
         if (controller is null || replay?.IsExporting == true)
         {
             message = Lang.Get("vsdirector:world-not-ready");
@@ -2832,12 +2825,6 @@ public sealed partial class VSDirectorModSystem : ModSystem
             return false;
         }
 
-        if (!EnsureDirectorAccess(out error))
-        {
-            Show(error);
-            return false;
-        }
-
         CameraFollowRig? rig = library!.FindFollowRig(id);
         if (rig is null)
         {
@@ -2890,7 +2877,7 @@ public sealed partial class VSDirectorModSystem : ModSystem
 
     internal bool TryPreviewFollowRig(CameraFollowRig rig)
     {
-        if (controller is null || replay?.IsExporting == true)
+        if (!HasPermission(DirectorPermission.FollowCameras) || controller is null || replay?.IsExporting == true)
         {
             return false;
         }
@@ -3756,12 +3743,6 @@ public sealed partial class VSDirectorModSystem : ModSystem
             return false;
         }
 
-        if (!EnsureDirectorAccess(out error))
-        {
-            Show(error);
-            return false;
-        }
-
         CameraPath? path = library!.FindPath(pathId);
         if (path is null)
         {
@@ -4105,12 +4086,6 @@ public sealed partial class VSDirectorModSystem : ModSystem
             return false;
         }
         if (!EnsureReady(out string error))
-        {
-            Show(error);
-            return false;
-        }
-
-        if (!EnsureDirectorAccess(out error))
         {
             Show(error);
             return false;
@@ -5242,7 +5217,7 @@ public sealed partial class VSDirectorModSystem : ModSystem
         out string message)
     {
         message = string.Empty;
-        if (capi is null || controller is null || !EnsureDirectorAccess(out message))
+        if (capi is null || controller is null || !EnsurePermission(DirectorPermission.RemoteChunkAccess, out message))
         {
             if (!string.IsNullOrWhiteSpace(message))
             {
@@ -10060,6 +10035,11 @@ public sealed partial class VSDirectorModSystem : ModSystem
 
     internal bool TryFollowReplayActorPath(string pathSelector, out string message)
     {
+        if (!EnsurePermission(DirectorPermission.PathLibrary, out message))
+        {
+            Show(message);
+            return false;
+        }
         CameraPath? path = FindPath(pathSelector);
         if (path is null)
         {
@@ -11117,6 +11097,11 @@ public sealed partial class VSDirectorModSystem : ModSystem
 
     internal bool TryActivateReplayPath(Guid pathId)
     {
+        if (!EnsurePermission(DirectorPermission.PathLibrary, out string message))
+        {
+            Show(message);
+            return false;
+        }
         if (replay?.IsPlaying != true)
         {
             Show(Lang.Get("vsdirector:replay-not-playing"));
@@ -11259,6 +11244,11 @@ public sealed partial class VSDirectorModSystem : ModSystem
         CameraFollowViewMode viewMode,
         out string message)
     {
+        if (!EnsurePermission(DirectorPermission.FollowCameras, out message))
+        {
+            Show(message);
+            return false;
+        }
         if (replay?.IsPlaying != true || controller is null)
         {
             message = Lang.Get("vsdirector:replay-not-playing");
@@ -12698,8 +12688,6 @@ public sealed partial class VSDirectorModSystem : ModSystem
             replay?.InitializeWorld(worldId);
             activeTakeCapture = null;
             lastTakeManifestPath = string.Empty;
-            accessAttempted = false;
-            automaticReplayAuthorizationPending = false;
             permissionClient?.Reset();
             anchorClient?.ResetSession();
             ClearReplayPreloadPreview();
@@ -12724,8 +12712,6 @@ public sealed partial class VSDirectorModSystem : ModSystem
         if (IsShuttingDown
             || !config.AutoRecordReplay
             || !HasPermission(DirectorPermission.ReplayCapture)
-            || (!IsClientOnly && (!HasPermission(DirectorPermission.RemoteChunkAccess)
-                || anchorClient?.AccessAllowed != true))
             || replay?.IsRecording == true
             || replay?.HasPendingSave == true
             || replay?.IsPlaying == true
@@ -12755,7 +12741,7 @@ public sealed partial class VSDirectorModSystem : ModSystem
 
     private void QueueAutomaticReplayRestart()
     {
-        if (!config.AutoRecordReplay || capi is null || IsShuttingDown)
+        if (!config.AutoRecordReplay || !HasPermission(DirectorPermission.ReplayCapture) || capi is null || IsShuttingDown)
         {
             return;
         }
@@ -12862,7 +12848,6 @@ public sealed partial class VSDirectorModSystem : ModSystem
         latestRecordingServerStatus = null;
         replay?.LeaveWorld();
         automaticReplayRecording = false;
-        automaticReplayAuthorizationPending = false;
         pendingAutomaticReplayAction = null;
         replayCameraState = DirectorReplayCameraState.Inactive;
         replayViewportCameraAuthority = DirectorReplayCameraAuthority.Timeline;
@@ -12899,7 +12884,6 @@ public sealed partial class VSDirectorModSystem : ModSystem
         latestRecordingServerStatus = null;
         replay?.LeaveWorld();
         automaticReplayRecording = false;
-        automaticReplayAuthorizationPending = false;
         pendingAutomaticReplayAction = null;
         replayCameraState = DirectorReplayCameraState.Inactive;
         replayViewportCameraAuthority = DirectorReplayCameraAuthority.Timeline;
@@ -13555,7 +13539,6 @@ public sealed partial class VSDirectorModSystem : ModSystem
 
         if (!config.AutoRecordReplay)
         {
-            automaticReplayAuthorizationPending = false;
             if (automaticReplayRecording
                 && !StopAutomaticReplay(continuation: null, out string stopError))
             {
@@ -13567,35 +13550,7 @@ public sealed partial class VSDirectorModSystem : ModSystem
             return;
         }
 
-        if (IsWorldReady && IsClientOnly)
-        {
-            QueueAutomaticReplayRestart();
-            return;
-        }
-
-        if (!IsWorldReady
-            || capi is null
-            || anchorClient is null
-            || !HasPermission(DirectorPermission.ReplayCapture)
-            || !HasPermission(DirectorPermission.RemoteChunkAccess))
-        {
-            return;
-        }
-
-        if (!anchorClient.AccessKnown)
-        {
-            automaticReplayAuthorizationPending = true;
-            anchorClient.RequestAccess();
-            return;
-        }
-
-        if (anchorClient.AccessAllowed)
-        {
-            string worldId = capi.World.SavegameIdentifier ?? string.Empty;
-            capi.Event.EnqueueMainThreadTask(
-                () => TryStartAutomaticReplay(worldId),
-                "vsdirector-enable-auto-replay");
-        }
+        if (IsWorldReady) QueueAutomaticReplayRestart();
     }
 
     private void ReconcileRecordingAssignment()
@@ -13744,6 +13699,11 @@ public sealed partial class VSDirectorModSystem : ModSystem
 
     private bool CanStartTakeReplay(out string error)
     {
+        if (!HasPermission(DirectorPermission.ReplayCapture))
+        {
+            error = "permission";
+            return false;
+        }
         error = string.Empty;
         if (replay is null)
         {
@@ -13978,6 +13938,7 @@ public sealed partial class VSDirectorModSystem : ModSystem
         return code switch
         {
             "world-not-ready" => Lang.Get("vsdirector:world-not-ready"),
+            "permission" => Lang.Get("vsdirector:permission-feature-denied"),
             "replay-recording-active" => Lang.Get("vsdirector:replay-recording-active"),
             "replay-not-recording" => Lang.Get("vsdirector:replay-not-recording"),
             "replay-save-in-progress" => Lang.Get("vsdirector:replay-save-in-progress"),
@@ -14134,39 +14095,6 @@ public sealed partial class VSDirectorModSystem : ModSystem
             CameraSequenceSampler.MinShotDurationSeconds,
             CameraSequenceSampler.MaxShotDurationSeconds);
         return false;
-    }
-
-    private bool EnsureDirectorAccess(out string message)
-    {
-        if (IsClientOnly)
-        {
-            message = string.Empty;
-            return true;
-        }
-
-        if (anchorClient is null)
-        {
-            message = Lang.Get("vsdirector:server-required");
-            return false;
-        }
-
-        accessAttempted = true;
-        if (!anchorClient.AccessKnown)
-        {
-            anchorClient.RequestAccess();
-            message = Lang.Get("vsdirector:authorization-pending");
-            return false;
-        }
-
-        if (!anchorClient.AccessAllowed)
-        {
-            anchorClient.RequestAccess();
-            message = Lang.Get("vsdirector:authorization-pending");
-            return false;
-        }
-
-        message = string.Empty;
-        return true;
     }
 
     private void OnClientTick(float deltaTime)
@@ -15285,36 +15213,45 @@ public sealed partial class VSDirectorModSystem : ModSystem
             Show(Lang.Get(key));
         }
 
-        if (!HasPermission(DirectorPermission.FreeCamera)
-            && controller?.IsFreeCamera == true)
+        if ((!HasPermission(DirectorPermission.FreeCamera) && controller?.IsFreeCamera == true)
+            || (!HasPermission(DirectorPermission.PathLibrary)
+                && (controller?.ActivePathId is not null || replayCameraState.Mode == DirectorReplayCameraMode.SyncedPath))
+            || (!HasPermission(DirectorPermission.FollowCameras) && controller?.ActiveFollowRigId is not null)
+            || (!HasPermission(DirectorPermission.CameraLibrary) && controller?.ActiveCameraId is Guid id
+                && library?.Find(id) is not null))
         {
             ExitCamera();
         }
-        if (!HasPermission(DirectorPermission.ReplayCapture)
-            && automaticReplayRecording)
+        if (!HasPermission(DirectorPermission.ReplayCapture))
         {
-            _ = StopAutomaticReplay(continuation: null, out _);
+            if (automaticReplayRecording) _ = StopAutomaticReplay(continuation: null, out _);
+            else if (IsReplayRecording) _ = TryStopReplayRecording(out _);
         }
-        if (!HasPermission(DirectorPermission.OffscreenSavedSources)
-            && liveOffscreenUsesSavedSource
-            && liveOffscreenState != LiveOffscreenRecordingState.Idle)
+        if (!HasPermission(DirectorPermission.ReplayPlayback))
+        {
+            if (IsReplayExporting) _ = TryStopReplayExport(out _);
+            if (IsReplayPlaying || IsReplayLoading) StopReplay();
+        }
+        if (IsLiveOffscreenBusy && !HasPermission(liveOffscreenUsesSavedSource
+                ? DirectorPermission.OffscreenSavedSources : DirectorPermission.OffscreenCurrentView))
         {
             _ = TryStopLiveOffscreenRecording(out _);
         }
+        if (!HasPermission(DirectorPermission.FollowCameras) || !HasPermission(DirectorPermission.RemoteChunkAccess))
+            CancelPendingRemoteFollow(stopAnchor: false);
         if (IsWorldReady)
         {
             if (HasPermission(DirectorPermission.RemoteChunkAccess))
             {
-                automaticReplayAuthorizationPending = config.AutoRecordReplay
-                    && HasPermission(DirectorPermission.ReplayCapture);
                 anchorClient?.RequestAccess();
             }
             else
             {
-                automaticReplayAuthorizationPending = false;
+                if (pendingRemoteLiveOffscreen is not null)
+                    FailPendingRemoteLiveOffscreen("vsdirector:permission-denied");
                 anchorClient?.ResetSession();
-                if (IsClientOnly) QueueAutomaticReplayRestart();
             }
+            QueueAutomaticReplayRestart();
         }
 
         if (!HasWorkspacePermission && workspace is not null)
@@ -15327,7 +15264,7 @@ public sealed partial class VSDirectorModSystem : ModSystem
             workspace?.Refresh();
         }
         settingsDialog?.RefreshPermissions();
-        if (DirectorEscapeMenuRuntime.Controls?.NeedsPermissionRefresh == true
+        if (DirectorEscapeMenuRuntime.Controls?.NeedsPermissionRefresh != false
             && DirectorEscapeMenuRuntime.Dialog is { } pauseMenu && pauseMenu.IsOpened())
             DirectorEscapeMenuComposePatch.BuildWindow(pauseMenu);
     }
@@ -15365,15 +15302,6 @@ public sealed partial class VSDirectorModSystem : ModSystem
                 }
             }
 
-            if (automaticReplayAuthorizationPending)
-            {
-                automaticReplayAuthorizationPending = false;
-                string worldId = capi?.World.SavegameIdentifier ?? string.Empty;
-                capi?.Event.EnqueueMainThreadTask(
-                    () => TryStartAutomaticReplay(worldId),
-                    "vsdirector-authorized-auto-replay");
-            }
-
             return;
         }
 
@@ -15383,17 +15311,7 @@ public sealed partial class VSDirectorModSystem : ModSystem
             FailPendingRemoteLiveOffscreen("vsdirector:permission-denied");
         }
 
-        if (status.MessageCode == "permission")
-        {
-            automaticReplayAuthorizationPending = false;
-            if (automaticReplayRecording
-                && !StopAutomaticReplay(continuation: null, out string stopError))
-            {
-                capi?.Logger.Warning(
-                    "VS Director: automatic replay recording did not stop after permission was denied: {0}",
-                    stopError);
-            }
-        }
+        if (status.MessageCode == "permission") return;
 
         if (recording?.ActiveTrack?.SourceType == DirectorRecordingSourceType.Workflow
             && liveWorkflowRunner?.IsPrepared == true)
@@ -15405,7 +15323,7 @@ public sealed partial class VSDirectorModSystem : ModSystem
         bool wasActive = controller?.IsActive == true;
         controller?.Deactivate();
         replayCameraState = DirectorReplayCameraState.Inactive;
-        if (!wasActive && !accessAttempted)
+        if (!wasActive)
         {
             return;
         }

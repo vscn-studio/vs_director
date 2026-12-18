@@ -116,7 +116,7 @@ internal static class SmokeTests
         ("client configuration normalizes and reloads in place", RunSync(ClientConfigurationNormalizesAndCopies)),
         ("voice PCM resampling and replay frames normalize safely", RunSync(VoicePcmAndReplayFramesWork)),
         ("OBS websocket authentication vector", RunSync(ObsAuthenticationVectorWorks)),
-        ("director permissions default narrowly and reserve full access for admin", RunSync(DirectorPermissionsAreGranular)),
+        ("director permissions default to local features and reserve server access", RunSync(DirectorPermissionsAreGranular)),
         ("live offscreen sources accept saved and transient current-view selectors", RunSync(LiveOffscreenSourcesValidateSelectors)),
         ("display coordinates, fixed frame schedule, and player animations", RunSync(CoordinatesFramesAndPlayerAnimationsNormalize)),
         ("replay remote chunk anchors prefer visible recorded players", RunSync(ReplayRemoteChunkAnchorSelectionWorks)),
@@ -3323,8 +3323,9 @@ internal static class SmokeTests
     private static void DirectorPermissionsAreGranular()
     {
         Check.Equal(
-            DirectorPermission.OffscreenCurrentView,
+            DirectorPermission.All & ~(DirectorPermission.RemoteChunkAccess | DirectorPermission.ActorRecording),
             DirectorPermissions.DefaultPlayerPermissions);
+        Check.Equal(DirectorPermissions.ClientOnlyPermissions, DirectorPermissions.DefaultPlayerPermissions);
         Check.True(DirectorPermissions.IsAdminRole("admin"));
         Check.True(DirectorPermissions.IsAdminRole("ADMIN"));
         Check.False(DirectorPermissions.IsAdminRole("director"));

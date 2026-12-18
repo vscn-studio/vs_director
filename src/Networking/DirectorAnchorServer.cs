@@ -36,11 +36,11 @@ internal sealed class DirectorAnchorServer : IDisposable
     private readonly long tickListenerId;
     private bool preferPreloadWork;
 
-    public DirectorAnchorServer(ICoreServerAPI sapi, DirectorPermissionServer permissions)
+    public DirectorAnchorServer(ICoreServerAPI sapi, DirectorPermissionServer permissions, DirectorServerConfig config)
     {
         this.sapi = sapi;
         this.permissions = permissions;
-        config = LoadConfig(sapi);
+        this.config = config;
         retention = new AnchorChunkRetention(sapi);
 
         channel = sapi.Network.GetChannel(DirectorNetwork.ChannelName)
@@ -1031,22 +1031,6 @@ internal sealed class DirectorAnchorServer : IDisposable
                     }
                 }
             }
-        }
-    }
-
-    private static DirectorServerConfig LoadConfig(ICoreServerAPI api)
-    {
-        const string fileName = "VSDirectorServer.json";
-        try
-        {
-            DirectorServerConfig config = api.LoadModConfig<DirectorServerConfig>(fileName) ?? new DirectorServerConfig();
-            api.StoreModConfig(config, fileName);
-            return config;
-        }
-        catch (Exception ex)
-        {
-            api.Logger.Warning("VS Director: failed to load server config: {0}", ex.Message);
-            return new DirectorServerConfig();
         }
     }
 

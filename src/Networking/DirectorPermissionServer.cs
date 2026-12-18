@@ -9,11 +9,15 @@ internal sealed class DirectorPermissionServer : IDisposable
 
     private readonly ICoreServerAPI sapi;
     private readonly IServerNetworkChannel channel;
-    private DirectorPermissionStoreDocument store;
+    private readonly DirectorPermission defaultPermissions;
+    private readonly DirectorPermissionStoreDocument store;
 
-    public DirectorPermissionServer(ICoreServerAPI sapi)
+    public DirectorPermissionServer(ICoreServerAPI sapi, DirectorServerConfig config)
     {
         this.sapi = sapi;
+        defaultPermissions = config.AllowClientOnlyFeaturesByDefault
+            ? DirectorPermissions.DefaultPlayerPermissions
+            : DirectorPermission.None;
         store = Load();
         foreach (DirectorPermissionDefinition definition in DirectorPermissions.Definitions)
         {
@@ -31,21 +35,14 @@ internal sealed class DirectorPermissionServer : IDisposable
     public bool Has(IServerPlayer player, DirectorPermission permission)
     {
         if (permission == DirectorPermission.None || DirectorPermissions.Sanitize((long)permission) != permission) return false;
-        if (IsAdmin(player)
-            || (DirectorPermissions.DefaultPlayerPermissions & permission) == permission)
-        {
-            return true;
-        }
+        if (IsAdmin(player)) return true;
 
-        DirectorPermission assigned = AssignedPermissions(player.PlayerUID);
-        if ((assigned & permission) == permission)
-        {
-            return true;
-        }
+        DirectorPermission missing = permission & ~PlayerPermissions(player.PlayerUID);
+        if (missing == DirectorPermission.None) return true;
 
-        return DirectorPermissions.Definitions
-            .Where(definition => (permission & definition.Permission) != 0)
-            .All(definition => ((assigned | DirectorPermissions.DefaultPlayerPermissions) & definition.Permission) != 0 || player.HasPrivilege(definition.Code));
+        foreach (var definition in DirectorPermissions.Definitions)
+            if ((missing & definition.Permission) != 0 && !player.HasPrivilege(definition.Code)) return false;
+        return true;
     }
 
     public void Dispose()
@@ -95,9 +92,15 @@ internal sealed class DirectorPermissionServer : IDisposable
             bool hadPrevious = store.Players.TryGetValue(
                 targetUid,
                 out DirectorPermissionStoreEntry? previous);
-            DirectorPermission permissions = DirectorPermissions.Sanitize(request.PermissionMask)
-                & ~DirectorPermissions.DefaultPlayerPermissions;
-            if (permissions == DirectorPermission.None)
+            DirectorPermission selected = DirectorPermissions.Sanitize(request.PermissionMask);
+            // Keep older explicit grants when editing a player under permissive defaults.
+            DirectorPermission previousGrants = DirectorPermissions.Sanitize(previous?.PermissionMask ?? 0);
+            DirectorPermission permissions = selected & (~defaultPermissions | previousGrants);
+            long disabledMask = defaultPermissions == DirectorPermission.None
+                ? previous?.DisabledClientMask ?? 0
+                : request.DisabledClientMask;
+            DirectorPermission disabled = (DirectorPermission)disabledMask & DirectorPermissions.ClientOnlyPermissions & ~selected;
+            if (permissions == DirectorPermission.None && disabled == DirectorPermission.None)
             {
                 store.Players.Remove(targetUid);
             }
@@ -106,7 +109,8 @@ internal sealed class DirectorPermissionServer : IDisposable
                 store.Players[targetUid] = new DirectorPermissionStoreEntry
                 {
                     PlayerName = knownName,
-                    PermissionMask = (long)permissions
+                    PermissionMask = (long)permissions,
+                    DisabledClientMask = (long)disabled
                 };
             }
 
@@ -133,10 +137,14 @@ internal sealed class DirectorPermissionServer : IDisposable
         SendSnapshot(player, includeRoster: IsAdmin(player));
     }
 
-    private DirectorPermission AssignedPermissions(string playerUid)
-        => store.Players.TryGetValue(playerUid, out DirectorPermissionStoreEntry? entry)
-            ? DirectorPermissions.Sanitize(entry.PermissionMask)
-            : DirectorPermission.None;
+    private DirectorPermission EnabledByDefault(DirectorPermissionStoreEntry? entry)
+        => defaultPermissions & ~(DirectorPermission)(entry?.DisabledClientMask ?? 0);
+
+    private DirectorPermission PlayerPermissions(string playerUid)
+    {
+        store.Players.TryGetValue(playerUid, out var entry);
+        return EnabledByDefault(entry) | DirectorPermissions.Sanitize(entry?.PermissionMask ?? 0);
+    }
 
     private void RememberPlayer(string playerUid, string playerName)
     {
@@ -153,7 +161,7 @@ internal sealed class DirectorPermissionServer : IDisposable
         bool isAdmin = IsAdmin(player);
         DirectorPermission effective = isAdmin
             ? DirectorPermission.All
-            : DirectorPermissions.DefaultPlayerPermissions | AssignedPermissions(player.PlayerUID);
+            : PlayerPermissions(player.PlayerUID);
         foreach (DirectorPermissionDefinition definition in DirectorPermissions.Definitions)
         {
             if (player.HasPrivilege(definition.Code))
@@ -188,12 +196,14 @@ internal sealed class DirectorPermissionServer : IDisposable
                 store.Players.TryGetValue(uid, out DirectorPermissionStoreEntry? entry);
                 var live = sapi.World.PlayerByUid(uid) as IServerPlayer;
                 bool isAdmin = live is not null ? IsAdmin(live) : DirectorPermissions.IsAdminRole(data?.RoleCode) || HasStoredPrivilege(data, Privilege.controlserver);
-                DirectorPermission inherited = DirectorPermissions.DefaultPlayerPermissions;
+                DirectorPermission inherited = DirectorPermission.None;
                 foreach (var definition in DirectorPermissions.Definitions)
                     if (live is not null ? live.HasPrivilege(definition.Code) : HasStoredPrivilege(data, definition.Code)) inherited |= definition.Permission;
+                DirectorPermission assigned = DirectorPermissions.Sanitize(entry?.PermissionMask ?? 0);
+                DirectorPermission defaults = EnabledByDefault(entry);
                 DirectorPermission permissions = isAdmin
                     ? DirectorPermission.All
-                    : inherited | AssignedPermissions(uid);
+                    : inherited | assigned | defaults;
                 return new DirectorPermissionMemberDto
                 {
                     PlayerUid = uid,
@@ -205,7 +215,9 @@ internal sealed class DirectorPermissionServer : IDisposable
                         && online.ConnectionState == EnumClientState.Playing,
                     IsAdmin = isAdmin,
                     PermissionMask = (long)permissions,
-                    AssignedMask = (long)AssignedPermissions(uid), InheritedMask = (long)inherited
+                    AssignedMask = (long)assigned,
+                    InheritedMask = (long)inherited,
+                    EnabledByDefaultMask = (long)defaults
                 };
             })
             .OrderByDescending(member => member.Online)
@@ -263,4 +275,6 @@ public sealed class DirectorPermissionStoreEntry
     public string PlayerName { get; set; } = string.Empty;
 
     public long PermissionMask { get; set; }
+
+    public long DisabledClientMask { get; set; }
 }

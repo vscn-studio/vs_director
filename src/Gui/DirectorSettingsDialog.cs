@@ -124,7 +124,8 @@ internal sealed partial class DirectorSettingsDialog : DirectorImGuiDialog
             || owner.HasPermission(DirectorPermission.PathLibrary) || owner.HasPermission(DirectorPermission.FollowCameras),
         SettingsPage.Offscreen => owner.HasPermission(DirectorPermission.OffscreenCurrentView) || owner.HasPermission(DirectorPermission.OffscreenSavedSources),
         SettingsPage.Accessibility => owner.HasWorkspacePermission || owner.HasPermission(DirectorPermission.ModelOutlines),
-        SettingsPage.Experimental or SettingsPage.Permissions => owner.IsDirectorAdmin,
+        SettingsPage.Experimental => owner.HasPermission(DirectorPermission.ReplayPlayback),
+        SettingsPage.Permissions => owner.IsDirectorAdmin,
         _ => false
     };
 

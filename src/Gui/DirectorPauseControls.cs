@@ -28,10 +28,12 @@ internal sealed class DirectorPauseControls(GuiComposer composer, VSDirectorModS
     internal string ReplayName => (composer.GetElement(ReplayNameKey) as GuiElementTextInput)?.GetText() ?? "";
     internal string CameraName => (composer.GetElement(CameraNameKey) as GuiElementTextInput)?.GetText() ?? "";
     internal string SelectedSource => (composer.GetElement(OffscreenSourceKey) as GuiElementDropDown)?.SelectedValue ?? "";
+    private const DirectorPermission OffscreenPermissions = DirectorPermission.OffscreenCurrentView | DirectorPermission.OffscreenSavedSources;
     private const DirectorPermission LayoutPermissions = DirectorPermission.ReplayCapture
-        | DirectorPermission.OffscreenSavedSources | DirectorPermission.CameraLibrary | DirectorPermission.FreeCamera;
+        | OffscreenPermissions | DirectorPermission.CameraLibrary | DirectorPermission.FreeCamera;
     internal DirectorPermission VisiblePermissions { get; private set; }
-    internal static int RowCount(VSDirectorModSystem owner) => 1
+    internal static int RowCount(VSDirectorModSystem owner)
+        => ((owner.PermissionsForPauseMenu & OffscreenPermissions) != 0 ? 1 : 0)
         + (owner.HasPermission(DirectorPermission.ReplayCapture) ? 1 : 0)
         + (owner.IsReplayPlaying ? 1 : 0)
         + (owner.HasPermission(DirectorPermission.CameraLibrary) ? 1 : 0)
@@ -78,12 +80,15 @@ internal sealed class DirectorPauseControls(GuiComposer composer, VSDirectorModS
                 fieldWidth + ButtonGap, y, actionWidth, actions[0]);
             y += pitch;
         }
-        if (owner.HasPermission(DirectorPermission.OffscreenSavedSources))
-            GuiComposerHelpers.AddDropDown(composer, sourceValues, sourceNames, 0, null,
-                ElementBounds.Fixed(0, y + (height - 30) / 2, fieldWidth, 30), OffscreenSourceKey);
-        Button("pause-offscreen", owner.CanStopLiveOffscreen ? "escape-stop-offscreen-recording" : "escape-offscreen-render",
-            fieldWidth + ButtonGap, y, actionWidth, actions[3]);
-        y += pitch;
+        if ((VisiblePermissions & OffscreenPermissions) != 0)
+        {
+            if (owner.HasPermission(DirectorPermission.OffscreenSavedSources))
+                GuiComposerHelpers.AddDropDown(composer, sourceValues, sourceNames, 0, null,
+                    ElementBounds.Fixed(0, y + (height - 30) / 2, fieldWidth, 30), OffscreenSourceKey);
+            Button("pause-offscreen", owner.CanStopLiveOffscreen ? "escape-stop-offscreen-recording" : "escape-offscreen-render",
+                fieldWidth + ButtonGap, y, actionWidth, actions[3]);
+            y += pitch;
+        }
         if (owner.HasPermission(DirectorPermission.CameraLibrary))
         {
             Input(CameraNameKey, y);
@@ -132,7 +137,8 @@ internal sealed class DirectorPauseControls(GuiComposer composer, VSDirectorModS
         Button("pause-playback", owner.IsReplayPaused ? "escape-resume-replay" : "escape-pause-replay", owner.IsReplayPlaying);
         Enabled("pause-exit", owner.IsReplayPlaying);
         Button("pause-offscreen", offscreen ? "escape-stop-offscreen-recording" : "escape-offscreen-render",
-            offscreen || owner.CanStartEscapeMenuLiveOffscreen);
+            offscreen || (owner.CanStartEscapeMenuLiveOffscreen
+                && (owner.HasPermission(DirectorPermission.OffscreenCurrentView) || SelectedSource.Length > 0)));
         bool cameraEnabled = owner.IsWorldReady && owner.HasPermission(DirectorPermission.CameraLibrary);
         Enabled(CameraNameKey, cameraEnabled);
         Enabled("pause-create-camera", cameraEnabled);
