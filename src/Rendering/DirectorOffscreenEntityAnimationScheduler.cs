@@ -115,6 +115,8 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
             ? Math.Clamp(frameDeltaTime, 0f, 0.1f)
             : 0f;
         double maxDistanceSquared = ClientSettings.ViewDistance * ClientSettings.ViewDistance;
+        double absoluteY = view.Pose.Y + view.Pose.Dimension * 32768d;
+        FrustumCulling frustumCuller = capi.Render.DefaultFrustumCuller;
         DirectorReplayManager? replay = DirectorReplayRuntime.Manager;
         List<ViewBinding> bindings = new();
 
@@ -129,7 +131,27 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
                 || replay?.IsLiveEntitySuppressed(entity) == true
                 || replay?.ShouldRenderReplayEntity(entity.EntityId) == false
                 || (!entity.AllowOutsideLoadedRange
-                    && dx * dx + dz * dz > maxDistanceSquared))
+                    && dx * dx + dz * dz > maxDistanceSquared)
+                || VSDirector.Runtime.DirectorCreationRuntime.Current?.ShouldHideEntity(entity) == true)
+            {
+                continue;
+            }
+
+            // Detached animation snapshots and renderer preparation are
+            // expensive. The offscreen camera only needs them for entities
+            // inside its frustum, plus entities the main camera already used
+            // for rendering or shadows. The latter can still contribute to
+            // the offscreen shadow map even when outside the camera frustum.
+            double dy = entity.Pos.InternalY - absoluteY;
+            double radius = Math.Max(
+                entity.FrustumSphereRadius,
+                Math.Abs(dy) < 1d ? 1d : entity.FrustumSphereRadius);
+            bool inOffscreenFrustum = frustumCuller.SphereInFrustum(
+                entity.Pos.X,
+                entity.Pos.InternalY,
+                entity.Pos.Z,
+                radius);
+            if (!inOffscreenFrustum && !entity.IsRendered && !entity.IsShadowRendered)
             {
                 continue;
             }

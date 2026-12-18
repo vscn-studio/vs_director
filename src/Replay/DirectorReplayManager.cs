@@ -11343,16 +11343,14 @@ internal sealed partial class DirectorReplayManager : IDisposable
             using var reads = new DirectorReplayPages.ReadBatch(starting.Document.Pages);
             if (!starting.ChunksReady)
             {
-                if ((CanPreloadRemoteTerrain?.Invoke() == true && !UpdatePreloadReadiness(starting))
-                    || !IsPlaybackObservationAreaReady(starting.Document, 0d))
+                bool terrainReady = CanPreloadRemoteTerrain?.Invoke() != true
+                    || UpdatePreloadReadiness(starting);
+                if (terrainReady && IsPlaybackObservationAreaReady(starting.Document, 0d))
                 {
-                    return;
+                    starting.ChunksReady = true;
+                    capi.Logger.Debug(
+                        "VS Director: replay observation chunks are ready.");
                 }
-
-                starting.ChunksReady = true;
-                capi.Logger.Debug(
-                    "VS Director: replay observation chunks are ready; initializing {0} actors.",
-                    starting.Document.Actors.Count);
             }
 
             Stopwatch actorWork = Stopwatch.StartNew();
@@ -11386,6 +11384,14 @@ internal sealed partial class DirectorReplayManager : IDisposable
             }
 
             if (starting.NextActorIndex < starting.Document.Actors.Count)
+            {
+                return;
+            }
+
+            // Replay actors can be prepared while the server streams the
+            // observation terrain. Hold playback activation until both are
+            // ready, while avoiding a serial terrain-then-actors startup.
+            if (!starting.ChunksReady)
             {
                 return;
             }
@@ -11460,7 +11466,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
     {
         long now = capi.ElapsedMilliseconds;
         var columns = starting.StartupPlan.ObservationColumns;
-        if (starting.LastPreloadCheckMs > 0 && now - starting.LastPreloadCheckMs < 500)
+        if (starting.LastPreloadCheckMs > 0 && now - starting.LastPreloadCheckMs < 100)
             return starting.PreloadReadyColumns == columns.Count;
 
         starting.LastPreloadCheckMs = now;
