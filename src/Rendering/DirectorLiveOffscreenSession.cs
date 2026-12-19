@@ -14,9 +14,12 @@ internal sealed class DirectorLiveOffscreenSession : IDisposable
     private readonly string name;
     private readonly int width;
     private readonly int height;
-    private readonly int obsFramesPerSecond;
-    private long lastObsFrameSlot = -1;
-    private long lastObsRenderMilliseconds = -1;
+    private readonly int framesPerSecond;
+    private readonly bool previewCurrentView;
+    private long firstFrameMilliseconds = -1;
+    private long lastFrameSlot = -1;
+    private double? recordingStartedAt;
+    private long lastRenderMilliseconds = -1;
     private readonly DirectorObsSharedTransport? transport;
     private readonly IDirectorOffscreenFrameSink sink;
     private readonly DirectorObsSharedFrameSink? obsSink;
@@ -41,7 +44,7 @@ internal sealed class DirectorLiveOffscreenSession : IDisposable
 
     internal string AudioFailure => audio?.FailureMessage ?? string.Empty;
 
-    internal string OutputFailure => fileSink?.FailureMessage ?? string.Empty;
+    internal string OutputFailure => fileSink?.FailureMessage ?? obsSink?.FailureMessage ?? string.Empty;
 
     internal DirectorOffscreenFfmpegStatistics OutputStatistics
         => fileSink?.Statistics ?? default;
@@ -70,24 +73,25 @@ internal sealed class DirectorLiveOffscreenSession : IDisposable
         Func<double, DirectorOffscreenCameraPose?> poseEvaluator,
         Func<Vec3f?> playerPositionEvaluator,
         bool captureDirectorAudio,
-        bool captureVoiceAudio)
+        bool captureVoiceAudio,
+        bool previewCurrentView)
     {
         this.renderer = renderer ?? throw new ArgumentNullException(nameof(renderer));
         viewId = Guid.NewGuid();
         this.name = string.IsNullOrWhiteSpace(name) ? "VS Director" : name.Trim();
         this.width = width;
         this.height = height;
-        obsFramesPerSecond = Math.Clamp(framesPerSecond, 1, 240);
+        this.framesPerSecond = Math.Clamp(framesPerSecond, 1, 240);
         this.poseEvaluator = poseEvaluator ?? throw new ArgumentNullException(nameof(poseEvaluator));
         this.playerPositionEvaluator = playerPositionEvaluator
             ?? throw new ArgumentNullException(nameof(playerPositionEvaluator));
         this.captureVoiceAudio = captureVoiceAudio;
+        this.previewCurrentView = previewCurrentView;
         transport = new DirectorObsSharedTransport(width, height);
         obsSink = new DirectorObsSharedFrameSink(
             viewId,
             width,
             height,
-            framesPerSecond,
             transport);
         sink = obsSink;
         audio = captureDirectorAudio || captureVoiceAudio
@@ -117,6 +121,7 @@ internal sealed class DirectorLiveOffscreenSession : IDisposable
         playerPositionEvaluator = static () => null;
         this.fileSink = fileSink ?? throw new ArgumentNullException(nameof(fileSink));
         this.captureVoiceAudio = captureVoiceAudio;
+        framesPerSecond = fileSink.FramesPerSecond;
         sink = fileSink;
         voiceWave = captureVoiceAudio && !string.IsNullOrWhiteSpace(voiceWavePath)
             ? new DirectorVoiceWaveWriter(voiceWavePath)
@@ -162,21 +167,44 @@ internal sealed class DirectorLiveOffscreenSession : IDisposable
     }
 
     internal void SetRecording(bool recording)
-        => transport?.SetRecording(recording);
-
-    // Limit only the live OBS view. File export and independent preview views
-    // have their own clocks and must continue to render on their schedules.
-    internal bool ShouldRenderView(DirectorOffscreenMultiViewRenderer owner, Guid candidate)
-        => obsSink is null || !ReferenceEquals(renderer, owner) || candidate != viewId
-            || DirectorObsFramePacing.IsDue(clock.ElapsedMilliseconds, obsFramesPerSecond, ref lastObsFrameSlot);
-
-    internal float RenderDelta(DirectorOffscreenMultiViewRenderer owner, Guid candidate, float fallback)
     {
-        if (obsSink is null || !ReferenceEquals(renderer, owner) || candidate != viewId) return fallback;
-        long now = clock.ElapsedMilliseconds;
-        float delta = lastObsRenderMilliseconds < 0 ? fallback
-            : Math.Clamp((now - lastObsRenderMilliseconds) / 1000f, 0f, .1f);
-        lastObsRenderMilliseconds = now;
+        if (recording)
+        {
+            recordingStartedAt = clock.Elapsed.TotalSeconds;
+            firstFrameMilliseconds = lastFrameSlot = -1;
+        }
+        transport?.SetRecording(recording);
+    }
+
+    // Preview holds paths at their first keyframe. The capture clock stays monotonic
+    // across StartRecord so frame slots and PBO timestamps never jump backwards.
+    internal double SourceTime(double seconds)
+        => transport is null ? seconds
+            : recordingStartedAt is double start ? Math.Max(0d, seconds - start) : 0d;
+
+    internal bool OwnsView(DirectorOffscreenMultiViewRenderer owner, DirectorOffscreenViewRequest view)
+        => ReferenceEquals(renderer, owner) && view.ViewId == viewId;
+
+    // OBS framing does not need the full recording rate. Workspace previews and
+    // offline export views have independent clocks and never use this limit.
+    internal bool ShouldRenderView(DirectorOffscreenMultiViewRenderer owner, DirectorOffscreenViewRequest view)
+    {
+        if (!OwnsView(owner, view)) return true;
+        long now = view.CaptureClockMilliseconds ?? clock.ElapsedMilliseconds;
+        if (firstFrameMilliseconds < 0) firstFrameMilliseconds = now;
+        int rate = obsSink is not null && recordingStartedAt is null ? Math.Min(30, framesPerSecond) : framesPerSecond;
+        bool due = DirectorLiveFramePacing.IsDue(now - firstFrameMilliseconds, rate, ref lastFrameSlot);
+        // Even skipped frames must release completed PBOs so a full ring can recover.
+        return obsSink is not null ? obsSink.PrepareLiveFrame(due) : fileSink!.PrepareLiveFrame(now, due);
+    }
+
+    internal float RenderDelta(DirectorOffscreenMultiViewRenderer owner, DirectorOffscreenViewRequest view, float fallback)
+    {
+        if (!OwnsView(owner, view)) return fallback;
+        long now = view.CaptureClockMilliseconds ?? clock.ElapsedMilliseconds;
+        float delta = lastRenderMilliseconds < 0 ? fallback
+            : Math.Clamp((now - lastRenderMilliseconds) / 1000f, 0f, .1f);
+        lastRenderMilliseconds = now;
         return delta;
     }
 
@@ -187,7 +215,7 @@ internal sealed class DirectorLiveOffscreenSession : IDisposable
             return;
         }
 
-        DirectorOffscreenCameraPose? evaluated = poseEvaluator(clock.Elapsed.TotalSeconds);
+        DirectorOffscreenCameraPose? evaluated = poseEvaluator(SourceTime(clock.Elapsed.TotalSeconds));
         DirectorOffscreenCameraPose pose;
         lock (poseSync)
         {
@@ -240,21 +268,18 @@ internal sealed class DirectorLiveOffscreenSession : IDisposable
 
     private void SetView(DirectorOffscreenCameraPose pose, long milliseconds)
     {
-        renderer.SetViews(new[]
+        renderer.SetLiveView(new DirectorOffscreenViewRequest
         {
-            new DirectorOffscreenViewRequest
-            {
-                ViewId = viewId,
-                Name = name,
-                Width = width,
-                Height = height,
-                Pose = pose,
-                CaptureClockMilliseconds = milliseconds,
-                RenderTerrain = true,
-                RenderEntities = true,
-                RenderLocalPlayer = true,
-                RenderOpaqueParticles = true
-            }
+            ViewId = viewId,
+            Name = name,
+            Width = width,
+            Height = height,
+            Pose = pose,
+            CaptureClockMilliseconds = milliseconds,
+            RenderTerrain = true,
+            RenderEntities = true,
+            RenderLocalPlayer = renderer.ShouldRenderLivePlayer(pose, previewCurrentView && recordingStartedAt is null),
+            RenderOpaqueParticles = true
         });
     }
 
@@ -271,6 +296,7 @@ internal sealed class DirectorLiveOffscreenSession : IDisposable
             DirectorLiveOffscreenRuntime.Session = null;
         }
         renderer.RemoveSink(sink);
+        fileSink?.ReleaseLiveVideo();
         renderer.Enabled = false;
         renderer.SetViews(Array.Empty<DirectorOffscreenViewRequest>());
         audio?.Dispose();

@@ -7,6 +7,7 @@ internal static class ReplayRecordingChecks
     {
         CaptureRoundTrip();
         EventBoundaries();
+        AnimationPairing();
     }
 
     private static void CaptureRoundTrip()
@@ -99,6 +100,42 @@ internal static class ReplayRecordingChecks
         recording.Dispose();
         try { _ = actor.Samples[0]; throw new Exception("A view read a returned pool buffer."); }
         catch (ObjectDisposedException) { }
+    }
+
+    private static void AnimationPairing()
+    {
+        static DirectorReplayAnimationSample Layer(string code, string key, float weight) => new()
+        {
+            Code = code, StateCode = key, Weight = weight, ElementWeights = new() { ["arm"] = weight },
+            ElementBlendModes = new() { ["arm"] = 2 }
+        };
+        var left = new DirectorReplayActorSample { AnimationStates = [Layer("Run", "legs", 1), Layer("RUN", "arms", 2)] };
+        var right = new DirectorReplayActorSample { TimeSeconds = 1, AnimationStates = [Layer("run", "arms", 4), Layer("Run", "legs", 5)] };
+        var actor = new DirectorReplayActorTrack { Samples = new() { left, right } };
+        var result = new DirectorReplayActorSample();
+        void Sample() => DirectorReplayMath.TrySample(actor, .25, result);
+        Sample();
+        Require(result.Animations.SequenceEqual(["Run"]) && result.AnimationStates.Count == 2
+            && result.AnimationStates[0].Weight == 2 && result.AnimationStates[1].Weight == 2.5f,
+            "Reordered layers with the same code crossed identities.");
+        result.AnimationStates[0].ElementWeights["arm"] = 15;
+        for (int i = 0; i < 200; i++) Sample();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 1000; i++) Sample();
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Require(allocated < 1024 && left.AnimationStates[0].ElementWeights["arm"] == 1,
+            $"Stable playback layers allocated {allocated} bytes or changed a source mask.");
+
+        right.AnimationStates[0] = Layer("jump", "full", 1);
+        Sample();
+        Require(result.AnimationStates.Count == 3 && result.Animations.SequenceEqual(["Run", "jump"])
+            && result.AnimationStates[1].EasingFactor == .75f && result.AnimationStates[2].EasingFactor == .25f,
+            "A partial match leaked into the crossfade.");
+        left.AnimationStates = Enumerable.Range(0, 150).Select(i => Layer($"layer{i}", "pose", i)).ToList();
+        right.AnimationStates = left.AnimationStates.AsEnumerable().Reverse().ToList();
+        Sample();
+        Require(result.Animations.Count == 150 && result.AnimationStates[149].Weight == 149,
+            "A large modded animation stack was truncated.");
     }
 
     private static void EventBoundaries()

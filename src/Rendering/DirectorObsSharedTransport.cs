@@ -39,6 +39,7 @@ internal sealed class DirectorObsSharedTransport : IDisposable
     private const int AudioDroppedFramesOffset = 128;
 
     private readonly object sync = new();
+    private readonly object videoSync = new();
     private readonly MemoryMappedFile map;
     private readonly MemoryMappedViewAccessor view;
     private readonly int frameBytes;
@@ -55,7 +56,7 @@ internal sealed class DirectorObsSharedTransport : IDisposable
     {
         get
         {
-            lock (sync)
+            lock (videoSync)
             {
                 return disposed ? 0L : view.ReadInt64(VideoSequenceOffset);
             }
@@ -89,7 +90,7 @@ internal sealed class DirectorObsSharedTransport : IDisposable
 
     internal void SetRecording(bool recording)
     {
-        lock (sync)
+        lock (videoSync)
         {
             ThrowIfDisposed();
             view.Write(ProducerStateOffset, recording ? 2 : 1);
@@ -105,7 +106,8 @@ internal sealed class DirectorObsSharedTransport : IDisposable
             return;
         }
 
-        lock (sync)
+        // Keep large frame copies independent of audio writes and render-thread drop reports.
+        lock (videoSync)
         {
             ThrowIfDisposed();
             long sequence = view.ReadInt64(VideoSequenceOffset) + 1L;
@@ -242,6 +244,7 @@ internal sealed class DirectorObsSharedTransport : IDisposable
 
     public void Dispose()
     {
+        lock (videoSync)
         lock (sync)
         {
             if (disposed)

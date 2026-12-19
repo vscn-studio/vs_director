@@ -22,14 +22,12 @@ public static class DirectorReplayAnchorSelector
             return false;
         }
 
-        DirectorReplayActorTrack[] actors = document.Actors?
-            .Where(actor => actor?.Samples is { Count: > 0 })
-            .ToArray()
-            ?? Array.Empty<DirectorReplayActorTrack>();
+        var actors = document.Actors;
         string preferredUid = preferredPlayerUid?.Trim() ?? string.Empty;
 
-        if (TrySelectActor(actors, timeSeconds, preferredUid, requireVisible: true, out pose)
-            || TrySelectActor(actors, timeSeconds, preferredUid, requireVisible: false, out pose))
+        if (actors is { Count: > 0 }
+            && (TrySelectActor(actors, timeSeconds, preferredUid, requireVisible: true, out pose)
+                || TrySelectActor(actors, timeSeconds, preferredUid, requireVisible: false, out pose)))
         {
             return true;
         }
@@ -56,29 +54,25 @@ public static class DirectorReplayAnchorSelector
         out DirectorReplayAnchorPose pose)
     {
         pose = default;
-        IEnumerable<DirectorReplayActorTrack> candidates = actors;
-        if (requireVisible)
+        // Preserve stable priority without sorting the whole cast on every camera query.
+        for (int priority = preferredPlayerUid.Length > 0 ? 2 : 1; priority >= 0; priority--)
         {
-            candidates = candidates.Where(actor => DirectorReplayMath.IsActorVisible(actor, timeSeconds));
-        }
-
-        candidates = candidates
-            .OrderByDescending(actor => preferredPlayerUid.Length > 0
-                && string.Equals(actor.PlayerUid, preferredPlayerUid, StringComparison.Ordinal))
-            .ThenByDescending(actor => !string.IsNullOrWhiteSpace(actor.PlayerUid));
-
-        foreach (DirectorReplayActorTrack actor in candidates)
-        {
-            if (!DirectorReplayMath.TrySample(actor, timeSeconds, out DirectorReplayActorSample sample)
-                || !double.IsFinite(sample.X)
-                || !double.IsFinite(sample.Y)
-                || !double.IsFinite(sample.Z))
+            for (int i = 0; i < actors.Count; i++)
             {
-                continue;
-            }
+                var actor = actors[i];
+                if (actor?.Samples is not { Count: > 0 }) continue;
+                int rank = preferredPlayerUid.Length > 0 && actor.PlayerUid == preferredPlayerUid ? 2
+                    : !string.IsNullOrWhiteSpace(actor.PlayerUid) ? 1 : 0;
+                if (rank != priority || requireVisible && !DirectorReplayMath.IsActorVisible(actor, timeSeconds))
+                    continue;
 
-            pose = new DirectorReplayAnchorPose(sample.X, sample.Y, sample.Z, sample.Dimension);
-            return true;
+                if (!DirectorReplayMath.TrySamplePosition(actor, timeSeconds, out var sample)
+                    || !double.IsFinite(sample.X) || !double.IsFinite(sample.Y) || !double.IsFinite(sample.Z))
+                    continue;
+
+                pose = new DirectorReplayAnchorPose(sample.X, sample.Y, sample.Z, sample.Dimension);
+                return true;
+            }
         }
 
         return false;

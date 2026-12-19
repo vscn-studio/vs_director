@@ -9,6 +9,7 @@ using Vintagestory.API.MathTools;
 using Vintagestory.Client.NoObf;
 using VSDirector.Data;
 using VSDirector.Replay;
+using VSDirector.Rendering;
 using DirectorKeyframe = VSDirector.Data.CameraKeyframe;
 
 namespace VSDirector.Runtime;
@@ -42,6 +43,7 @@ internal sealed class DirectorCameraController : IDisposable
     private bool sequenceCompletionPending;
     private bool followTargetLostPending;
     private bool freeCameraActive;
+    private IMountableSeat? wakeUpSeat;
     private bool guiPointerCameraInput;
     private ReplayFollowExportState? replayFollowExportState;
     private ReplayFollowExportState? replayFollowPreviewState;
@@ -241,17 +243,34 @@ internal sealed class DirectorCameraController : IDisposable
 
     public bool TryCaptureCurrentView(string name, out CameraPreset preset)
     {
-        preset = new CameraPreset();
+        if (CaptureOffscreenView() is not DirectorOffscreenCameraPose view)
+        {
+            preset = new CameraPreset();
+            return false;
+        }
+        preset = new CameraPreset
+        {
+            Name = name,
+            X = view.X, Y = view.Y, Z = view.Z,
+            Dimension = view.Dimension,
+            Yaw = view.Yaw, Pitch = view.Pitch, Roll = view.Roll, Fov = view.Fov,
+            CreatedUtc = DateTimeOffset.UtcNow,
+            ModifiedUtc = DateTimeOffset.UtcNow
+        };
+        return true;
+    }
 
+    internal DirectorOffscreenCameraPose? CaptureOffscreenView()
+    {
         if (capi.World.Player?.Entity is not EntityPlayer entity)
         {
-            return false;
+            return null;
         }
 
         Vec3d eye = game.MainCamera.CameraEyePos;
         if (!IsFinite(eye.X) || !IsFinite(eye.Y) || !IsFinite(eye.Z))
         {
-            return false;
+            return null;
         }
 
         int dimension = preparedCameraPose?.Dimension
@@ -262,22 +281,10 @@ internal sealed class DirectorCameraController : IDisposable
         (float yaw, float pitch) = CameraViewAngles.Normalize(
             (float)(capi.World.Player.CameraYaw * DegreesPerRadian),
             (float)(capi.World.Player.CameraPitch * DegreesPerRadian));
-        preset = new CameraPreset
-        {
-            Name = name,
-            X = eye.X,
-            Y = eye.Y - dimension * 32768d,
-            Z = eye.Z,
-            Dimension = dimension,
-            Yaw = yaw,
-            Pitch = pitch,
-            Roll = (float)(capi.World.Player.CameraRoll * DegreesPerRadian),
-            Fov = (float)(DirectorClientCompatibility.GetFov(game.MainCamera) * DegreesPerRadian),
-            CreatedUtc = DateTimeOffset.UtcNow,
-            ModifiedUtc = DateTimeOffset.UtcNow
-        };
-
-        return true;
+        return new DirectorOffscreenCameraPose(
+            eye.X, eye.Y - dimension * 32768d, eye.Z, dimension, yaw, pitch,
+            (float)(capi.World.Player.CameraRoll * DegreesPerRadian),
+            (float)(DirectorClientCompatibility.GetFov(game.MainCamera) * DegreesPerRadian));
     }
 
     public bool TryActivate(CameraPreset camera, out string error)
@@ -346,6 +353,7 @@ internal sealed class DirectorCameraController : IDisposable
         followTargetLostPending = false;
         guiPointerCameraInput = false;
         freeCameraActive = true;
+        PrepareStandingPose();
         SetReplayElementClearView(false);
         return true;
     }
@@ -377,6 +385,7 @@ internal sealed class DirectorCameraController : IDisposable
         if (!TrySetReplayPose(pose, out _)) return false;
         guiPointerCameraInput = false;
         freeCameraActive = canUseFreeCamera();
+        if (freeCameraActive) PrepareStandingPose();
         return true;
     }
 
@@ -1239,6 +1248,7 @@ internal sealed class DirectorCameraController : IDisposable
         activeSequence = null;
         activeFollow = null;
         freeCameraActive = false;
+        wakeUpSeat = null;
         guiPointerCameraInput = false;
         RestoreHiddenFollowEntity();
         pathCompletionPending = false;
@@ -1911,6 +1921,21 @@ internal sealed class DirectorCameraController : IDisposable
     private static bool IsFinite(double value)
     {
         return !double.IsNaN(value) && !double.IsInfinity(value);
+    }
+
+    private void PrepareStandingPose()
+    {
+        wakeUpSeat = null;
+        if (game.EntityPlayer is not { } player) return;
+        player.Controls.FloorSitting = false;
+        if (player.MountedOn is { SuggestedAnimation.Code: "sleep" } bed) wakeUpSeat = bed;
+    }
+
+    internal EntityControls? TakeBedControlsForWakeUp()
+    {
+        IMountableSeat? bed = wakeUpSeat;
+        wakeUpSeat = null;
+        return bed is not null && ReferenceEquals(game.EntityPlayer?.MountedOn, bed) ? bed.Controls : null;
     }
 
     private void StopAllControlledMovement()

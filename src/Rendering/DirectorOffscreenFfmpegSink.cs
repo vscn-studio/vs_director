@@ -100,6 +100,9 @@ public sealed class DirectorOffscreenFfmpegSink : IDirectorOffscreenFrameSink, I
     private readonly Counters counters = new();
     private SinkState state;
     private DirectorOpenGlPboApi? gl;
+    private DirectorLiveNv12Converter? converter;
+    private bool useNv12;
+    private int FrameBytes => useNv12 ? options.Width * options.Height * 3 / 2 : options.Width * options.Height * 4;
     private ReadbackSlot[] slots = Array.Empty<ReadbackSlot>();
     private Channel<ReadbackPacket>? channel;
     private Process? process;
@@ -123,6 +126,60 @@ public sealed class DirectorOffscreenFfmpegSink : IDirectorOffscreenFrameSink, I
     private int gpuThreadId;
     private bool gpuCleanupQueued;
     private DirectorOffscreenFfmpegResult? stopResult;
+
+    internal int FramesPerSecond => options.FramesPerSecond;
+
+    // Select the pipe format on the GL thread before launching FFmpeg in the
+    // background. Unsupported renderers/sizes keep the original BGRA pipeline.
+    internal void PrepareLiveVideo()
+    {
+        if (state != SinkState.Created || options.RequireExactFrames || useNv12
+            || options.Width != options.OutputWidth || options.Height != options.OutputHeight
+            || options.Width % 4 != 0) return;
+        try
+        {
+            converter = new DirectorLiveNv12Converter(options.Width, options.Height);
+            useNv12 = true;
+        }
+        catch (Exception exception)
+        {
+            capi.Logger.Warning("VS Director: NV12 conversion unavailable, using BGRA: {0}", exception.Message);
+        }
+    }
+
+    internal void ReleaseLiveVideo()
+    {
+        converter?.Dispose();
+        converter = null;
+    }
+
+    // Only the real-time session calls this. Offline capture still submits every exact frame.
+    internal bool PrepareLiveFrame(long milliseconds, bool due)
+    {
+        lock (sync)
+        {
+            if (state != SinkState.Running || Volatile.Read(ref writerFailure) is not null) return false;
+            lastWorldMilliseconds = Math.Max(lastWorldMilliseconds, milliseconds);
+            if (slots.Length != 0)
+            {
+                EnsureGpuResources();
+                DrainReadySlots();
+            }
+            if (due && (slots.Length == 0 || FindFreeSlot() is not null)) return true;
+
+            Interlocked.Increment(ref counters.InputFrames);
+            if (due) Interlocked.Increment(ref counters.GpuBackpressureEvents);
+            else Interlocked.Increment(ref counters.RateLimitedInputFrames);
+            return false;
+        }
+    }
+
+    private ReadbackSlot? FindFreeSlot()
+    {
+        foreach (var slot in slots)
+            if (slot.State == SlotState.Free) return slot;
+        return null;
+    }
 
     public bool IsRunning
     {
@@ -197,7 +254,7 @@ public sealed class DirectorOffscreenFfmpegSink : IDirectorOffscreenFrameSink, I
                 options,
                 cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
-            ProcessStartInfo startInfo = BuildStartInfo(executable, codec, encoder, options);
+            ProcessStartInfo startInfo = BuildStartInfo(executable, codec, encoder, options, useNv12);
             created = new Process { StartInfo = startInfo };
             if (!created.Start())
             {
@@ -290,7 +347,7 @@ public sealed class DirectorOffscreenFfmpegSink : IDirectorOffscreenFrameSink, I
                     return;
                 }
 
-                ReadbackSlot? slot = slots.FirstOrDefault(candidate => candidate.State == SlotState.Free);
+                ReadbackSlot? slot = FindFreeSlot();
                 if (slot is null)
                 {
                     Interlocked.Increment(ref counters.GpuBackpressureEvents);
@@ -298,7 +355,7 @@ public sealed class DirectorOffscreenFfmpegSink : IDirectorOffscreenFrameSink, I
                 }
 
                 int repeats = (int)Math.Min(due, options.MaximumCatchUpFrames);
-                SubmitReadback(slot, repeats);
+                SubmitReadback(slot, repeats, frame.ColorTextureId);
                 scheduledFrames += repeats;
                 Interlocked.Add(ref counters.ScheduledFrames, repeats);
                 Interlocked.Increment(ref counters.SubmittedReadbacks);
@@ -513,7 +570,7 @@ public sealed class DirectorOffscreenFfmpegSink : IDirectorOffscreenFrameSink, I
         }
 
         gpuThreadId = Environment.CurrentManagedThreadId;
-        int bytes = checked(options.Width * options.Height * 4);
+        int bytes = FrameBytes;
         List<ReadbackSlot> created = new(options.PboRingSize);
         try
         {
@@ -555,13 +612,15 @@ public sealed class DirectorOffscreenFfmpegSink : IDirectorOffscreenFrameSink, I
         return checked(elapsed * options.FramesPerSecond / 1000L + 1L);
     }
 
-    private void SubmitReadback(ReadbackSlot slot, int repeats)
+    private void SubmitReadback(ReadbackSlot slot, int repeats, int sourceTexture)
     {
         slot.Sequence = ++submissionSequence;
         slot.RepeatCount = repeats;
         slot.BackpressureReported = false;
         slot.SubmittedAt = Stopwatch.GetTimestamp();
-        slot.Fence = gl!.SubmitRead(slot.BufferId, options.Width, options.Height);
+        slot.Fence = useNv12
+            ? converter!.Submit(gl!, slot.BufferId, sourceTexture)
+            : gl!.SubmitRead(slot.BufferId, options.Width, options.Height);
         slot.SetState(SlotState.PendingGpu);
     }
 
@@ -575,16 +634,17 @@ public sealed class DirectorOffscreenFfmpegSink : IDirectorOffscreenFrameSink, I
             }
         }
 
-        foreach (ReadbackSlot slot in slots
-            .Where(candidate => candidate.State != SlotState.Free)
-            .OrderBy(candidate => candidate.Sequence))
+        // The ring has at most 16 entries. Only unqueued slots need ordering.
+        while (true)
         {
-            SlotState slotState = slot.State;
-            if (slotState is SlotState.CopyInProgress or SlotState.CopyComplete)
+            ReadbackSlot? slot = null;
+            foreach (var candidate in slots)
             {
-                continue;
+                if (candidate.State is not (SlotState.PendingGpu or SlotState.MappedAwaitingQueue)) continue;
+                if (slot is null || candidate.Sequence < slot.Sequence) slot = candidate;
             }
-            if (slotState == SlotState.PendingGpu)
+            if (slot is null) break;
+            if (slot.State == SlotState.PendingGpu)
             {
                 DirectorOpenGlPboApi.FenceStatus fenceStatus = gl!.PollFence(slot.Fence);
                 if (fenceStatus == DirectorOpenGlPboApi.FenceStatus.Pending)
@@ -727,7 +787,7 @@ public sealed class DirectorOffscreenFfmpegSink : IDirectorOffscreenFrameSink, I
         int padding = DirectorFrameSchedule.FramesDue(target, encoded, maximumPadding);
         for (int index = 0; index < padding; index++)
         {
-            await stdin.WriteAsync(retainedFrame.AsMemory(0, checked(options.Width * options.Height * 4)))
+            await stdin.WriteAsync(retainedFrame.AsMemory(0, FrameBytes))
                 .ConfigureAwait(false);
             Interlocked.Increment(ref counters.EncodedFrames);
             Interlocked.Increment(ref counters.DuplicatedFrames);
@@ -846,6 +906,7 @@ public sealed class DirectorOffscreenFfmpegSink : IDirectorOffscreenFrameSink, I
     {
         lock (sync)
         {
+            ReleaseLiveVideo();
             if (slots.Length == 0 || gl is null)
             {
                 return;
@@ -1086,7 +1147,8 @@ public sealed class DirectorOffscreenFfmpegSink : IDirectorOffscreenFrameSink, I
         string executable,
         string codec,
         DirectorOffscreenVideoEncoder encoder,
-        DirectorOffscreenFfmpegOptions options)
+        DirectorOffscreenFfmpegOptions options,
+        bool useNv12)
     {
         ProcessStartInfo startInfo = new()
         {
@@ -1104,13 +1166,19 @@ public sealed class DirectorOffscreenFfmpegSink : IDirectorOffscreenFrameSink, I
         AddArguments(startInfo,
             "-hide_banner", "-loglevel", "warning", "-y",
             "-f", "rawvideo",
-            "-pixel_format", "bgra",
+            "-pixel_format", useNv12 ? "nv12" : "bgra",
             "-video_size", $"{options.Width}x{options.Height}",
-            "-framerate", options.FramesPerSecond.ToString(CultureInfo.InvariantCulture),
-            "-i", "pipe:0",
-            "-an",
-            "-vf", filters,
-            "-c:v", codec);
+            "-framerate", options.FramesPerSecond.ToString(CultureInfo.InvariantCulture));
+        // Tag both sides so FFmpeg never converts our already packed BT.709
+        // samples from its default raw-video colour matrix a second time.
+        if (useNv12)
+            AddArguments(startInfo, "-colorspace", "bt709", "-color_range", "tv", "-chroma_sample_location", "center");
+        AddArguments(startInfo, "-i", "pipe:0", "-an");
+        if (useNv12)
+            AddArguments(startInfo, "-colorspace", "bt709", "-color_range", "tv", "-chroma_sample_location", "center");
+        else
+            AddArguments(startInfo, "-vf", filters);
+        AddArguments(startInfo, "-c:v", codec);
         if (options.VideoBitrateKbps > 0)
         {
             AddArguments(startInfo, "-b:v", options.VideoBitrateKbps.ToString(CultureInfo.InvariantCulture) + "k");
@@ -1120,7 +1188,7 @@ public sealed class DirectorOffscreenFfmpegSink : IDirectorOffscreenFrameSink, I
             AddQualityArguments(startInfo, encoder, options);
         }
         AddArguments(startInfo,
-            "-pix_fmt", "yuv420p",
+            "-pix_fmt", useNv12 ? "nv12" : "yuv420p",
             "-r", options.FramesPerSecond.ToString(CultureInfo.InvariantCulture),
             "-movflags", "+faststart",
             options.OutputPath);

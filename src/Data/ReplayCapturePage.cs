@@ -65,6 +65,7 @@ internal sealed class ReplayCaptureDefinitions
     internal sealed class Animation(AnimationKey key, DirectorReplayAnimationSample source, Animation? previous)
     {
         internal readonly Animation? Previous = previous;
+        internal bool HasKey(AnimationKey candidate) => key.Equals(candidate);
         private readonly KeyValuePair<string, float>[] weights = source.ElementWeights.ToArray();
         private readonly KeyValuePair<string, int>[] modes = source.ElementBlendModes.ToArray();
 
@@ -100,10 +101,13 @@ internal sealed class ReplayCaptureDefinitions
         }
     }
 
-    internal Animation Define(DirectorReplayAnimationSample state)
+    internal Animation Define(DirectorReplayAnimationSample state, Animation? last)
     {
         var key = new AnimationKey(state.Code, state.StateCode, state.BlendMode,
             BitConverter.SingleToInt32Bits(state.EaseInSpeed), BitConverter.SingleToInt32Bits(state.EaseOutSpeed));
+        // Stable layers reuse the previous row's immutable definition. Check
+        // the bone maps too, since mods can edit metadata in place.
+        if (last is not null && last.HasKey(key) && last.Matches(state)) return last;
         animations.TryGetValue(key, out var head);
         for (var entry = head; entry is not null; entry = entry.Previous)
             if (entry.Matches(state)) return entry;
@@ -174,16 +178,17 @@ internal sealed class ReplayCapturePage : IDisposable
         int oldLength = index == count ? 0 : old.LayerCount;
         int length = s.AnimationStates.Count;
         ResizeLayers(index, start, oldLength, length);
+        // A rented array can contain arbitrary data. Only consult previously written rows.
+        ref readonly ActorSample last = ref poses[Math.Max(0, index - 1)];
         for (int i = 0; i < length; i++)
         {
             var state = s.AnimationStates[i];
-            layers[start + i] = new Layer(definitions.Define(state), state.Progress, state.RecordedFrame,
+            var previous = index > 0 && i < last.LayerCount ? layers[last.FirstLayer + i].Definition : null;
+            layers[start + i] = new Layer(definitions.Define(state, previous), state.Progress, state.RecordedFrame,
                 state.AnimationSpeed, state.EasingFactor, state.BlendedWeight, state.Iterations, state.Weight,
                 state.IsActive, state.IsRunning, state.NowPlaying, state.ShouldRewind, state.ShouldPlayTillEnd);
         }
         times[index] = time;
-        // A rented array can contain arbitrary data. Only consult previously written rows.
-        ref readonly ActorSample last = ref poses[Math.Max(0, index - 1)];
         old = new ActorSample
         {
             X = s.X, Y = s.Y, Z = s.Z, Dimension = s.Dimension,

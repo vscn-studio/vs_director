@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Threading.Channels;
 
 namespace VSDirector.Rendering;
 
@@ -7,12 +8,13 @@ internal sealed class DirectorObsSharedFrameSink : IDirectorOffscreenFrameSink, 
     private readonly Guid viewId;
     private readonly int width;
     private readonly int height;
-    private readonly int framesPerSecond;
     private readonly DirectorObsSharedTransport transport;
     private readonly ReadbackSlot[] slots;
     private DirectorOpenGlPboApi? gl;
-    private long firstMilliseconds = -1L;
-    private long scheduledFrames;
+    private readonly Channel<ReadbackSlot> copies;
+    private Task? publisher;
+    private Exception? publishFailure;
+    internal string FailureMessage => Volatile.Read(ref publishFailure)?.GetBaseException().Message ?? string.Empty;
     private long sequence;
     private int renderThreadId;
     private bool disposed;
@@ -21,18 +23,43 @@ internal sealed class DirectorObsSharedFrameSink : IDirectorOffscreenFrameSink, 
         Guid viewId,
         int width,
         int height,
-        int framesPerSecond,
         DirectorObsSharedTransport transport,
         int pboRingSize = 3)
     {
         this.viewId = viewId;
         this.width = width;
         this.height = height;
-        this.framesPerSecond = Math.Clamp(framesPerSecond, 1, 240);
         this.transport = transport ?? throw new ArgumentNullException(nameof(transport));
         slots = Enumerable.Range(0, Math.Clamp(pboRingSize, 3, 8))
             .Select(_ => new ReadbackSlot())
             .ToArray();
+        copies = Channel.CreateBounded<ReadbackSlot>(new BoundedChannelOptions(slots.Length)
+        {
+            SingleWriter = true,
+            SingleReader = true,
+            AllowSynchronousContinuations = false
+        });
+    }
+
+    internal bool PrepareLiveFrame(bool due)
+    {
+        if (disposed || Volatile.Read(ref publishFailure) is not null) return false;
+        if (gl is not null)
+        {
+            EnsureGpuResources();
+            DrainReadySlots();
+        }
+        if (!due) return false;
+        if (FindFreeSlot() is not null) return true;
+        transport.ReportDroppedVideoFrame();
+        return false;
+    }
+
+    private ReadbackSlot? FindFreeSlot()
+    {
+        foreach (var slot in slots)
+            if (slot.Fence == IntPtr.Zero && slot.Pixels == IntPtr.Zero) return slot;
+        return null;
     }
 
     public void OnFrame(in DirectorOffscreenFrame frame)
@@ -47,19 +74,7 @@ internal sealed class DirectorObsSharedFrameSink : IDirectorOffscreenFrameSink, 
         }
 
         EnsureGpuResources();
-        DrainReadySlots();
-        if (!FrameDue(frame.WorldElapsedMilliseconds))
-        {
-            return;
-        }
-
-        ReadbackSlot? slot = null;
-        foreach (ReadbackSlot candidate in slots)
-        {
-            if (candidate.Fence != IntPtr.Zero) continue;
-            slot = candidate;
-            break;
-        }
+        ReadbackSlot? slot = FindFreeSlot();
         if (slot is null)
         {
             transport.ReportDroppedVideoFrame();
@@ -71,18 +86,27 @@ internal sealed class DirectorObsSharedFrameSink : IDirectorOffscreenFrameSink, 
         slot.TimestampNanoseconds = timestamp / Stopwatch.Frequency * 1_000_000_000L
             + timestamp % Stopwatch.Frequency * 1_000_000_000L / Stopwatch.Frequency;
         slot.Fence = gl!.SubmitRead(slot.BufferId, width, height);
-        scheduledFrames++;
     }
 
-    private bool FrameDue(long milliseconds)
+    // Only the CPU copy runs off-thread. The GL thread keeps the buffer mapped
+    // and unavailable for reuse until it observes CopyComplete.
+    private async Task PublishFramesAsync()
     {
-        if (firstMilliseconds < 0L)
+        await foreach (var slot in copies.Reader.ReadAllAsync().ConfigureAwait(false))
         {
-            firstMilliseconds = milliseconds;
+            try
+            {
+                transport.PublishVideo(slot.Pixels, slot.TimestampNanoseconds);
+            }
+            catch (Exception exception)
+            {
+                Volatile.Write(ref publishFailure, exception);
+            }
+            finally
+            {
+                Volatile.Write(ref slot.CopyComplete, true);
+            }
         }
-        long elapsed = Math.Max(0L, milliseconds - firstMilliseconds);
-        long target = checked(elapsed * framesPerSecond / 1000L + 1L);
-        return target > scheduledFrames;
     }
 
     private void EnsureGpuResources()
@@ -101,6 +125,7 @@ internal sealed class DirectorObsSharedFrameSink : IDirectorOffscreenFrameSink, 
         }
 
         renderThreadId = Environment.CurrentManagedThreadId;
+        publisher = Task.Run(PublishFramesAsync);
         foreach (ReadbackSlot slot in slots)
         {
             slot.BufferId = gl.CreatePixelPackBuffer(transport.FrameBytes);
@@ -109,6 +134,14 @@ internal sealed class DirectorObsSharedFrameSink : IDirectorOffscreenFrameSink, 
 
     private void DrainReadySlots()
     {
+        foreach (var completed in slots)
+        {
+            if (!Volatile.Read(ref completed.CopyComplete)) continue;
+            if (!gl!.Unmap(completed.BufferId)) transport.ReportDroppedVideoFrame();
+            completed.Pixels = IntPtr.Zero;
+            completed.CopyComplete = false;
+        }
+
         while (true)
         {
             ReadbackSlot? slot = null;
@@ -136,14 +169,13 @@ internal sealed class DirectorObsSharedFrameSink : IDirectorOffscreenFrameSink, 
                 continue;
             }
 
-            try
-            {
-                transport.PublishVideo(pointer, slot.TimestampNanoseconds);
-            }
-            finally
+            ReleaseFence(slot);
+            slot.Pixels = pointer;
+            if (!copies.Writer.TryWrite(slot))
             {
                 _ = gl.Unmap(slot.BufferId);
-                ReleaseFence(slot);
+                slot.Pixels = IntPtr.Zero;
+                transport.ReportDroppedVideoFrame();
             }
         }
     }
@@ -156,6 +188,7 @@ internal sealed class DirectorObsSharedFrameSink : IDirectorOffscreenFrameSink, 
 
     internal void CompleteGpuCleanupOnRenderThread()
     {
+        Dispose();
         if (gl is null)
         {
             return;
@@ -172,6 +205,11 @@ internal sealed class DirectorObsSharedFrameSink : IDirectorOffscreenFrameSink, 
                 gl.DeleteFence(slot.Fence);
                 slot.Fence = IntPtr.Zero;
             }
+            if (slot.Pixels != IntPtr.Zero)
+            {
+                _ = gl.Unmap(slot.BufferId);
+                slot.Pixels = IntPtr.Zero;
+            }
             gl.DeletePixelPackBuffer(slot.BufferId);
             slot.BufferId = 0;
         }
@@ -180,13 +218,18 @@ internal sealed class DirectorObsSharedFrameSink : IDirectorOffscreenFrameSink, 
 
     public void Dispose()
     {
+        if (disposed) return;
         disposed = true;
+        copies.Writer.TryComplete();
+        publisher?.GetAwaiter().GetResult();
     }
 
     private sealed class ReadbackSlot
     {
         internal int BufferId;
         internal IntPtr Fence;
+        internal IntPtr Pixels;
+        internal bool CopyComplete;
         internal long Sequence;
         internal long TimestampNanoseconds;
     }

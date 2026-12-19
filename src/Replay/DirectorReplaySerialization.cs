@@ -22,6 +22,41 @@ internal static class DirectorReplaySerialization
     [ThreadStatic]
     private static Dictionary<BlockEntity, int>? blockEntitySerializationDepths;
 
+    // The game can synchronously serialize another object inside ToBytes.
+    // Detach the scratch writer until the outer callback finishes. Failed or
+    // unusually large writes never return to the per-thread cache.
+    private sealed class SnapshotBuffer
+    {
+        [ThreadStatic] private static SnapshotBuffer? available;
+        private readonly MemoryStream stream = new(1024);
+        internal readonly BinaryWriter Writer;
+
+        private SnapshotBuffer() => Writer = new BinaryWriter(stream);
+
+        internal static SnapshotBuffer Rent()
+        {
+            var buffer = available ?? new SnapshotBuffer();
+            available = null;
+            return buffer;
+        }
+
+        internal byte[]? Finish(byte[]? comparison = null)
+        {
+            Writer.Flush();
+            var bytes = stream.GetBuffer().AsSpan(0, checked((int)stream.Length));
+            // A scan only needs to detect change. If changed, CaptureBlockEvent
+            // takes the authoritative snapshot from the current world accessor.
+            byte[]? result = comparison is null ? bytes.ToArray()
+                : bytes.SequenceEqual(comparison) ? comparison : null;
+            if (stream.Capacity <= 256 * 1024)
+            {
+                stream.SetLength(0);
+                available = this;
+            }
+            return result;
+        }
+    }
+
     public static byte[] SerializeEntity(
         Entity entity,
         long replayEntityId,
@@ -42,11 +77,9 @@ internal static class DirectorReplaySerialization
                 player.selfNowShadowPass = true;
             }
             entity.EntityId = replayEntityId;
-            using MemoryStream stream = new();
-            using BinaryWriter writer = new(stream);
-            entity.ToBytes(writer, forClient: true);
-            writer.Flush();
-            return stream.ToArray();
+            var buffer = SnapshotBuffer.Rent();
+            entity.ToBytes(buffer.Writer, forClient: true);
+            return buffer.Finish()!;
         }
         finally
         {
@@ -59,6 +92,12 @@ internal static class DirectorReplaySerialization
     }
 
     public static byte[] SerializeBlockEntity(BlockEntity blockEntity)
+        => WriteBlockEntity(blockEntity, null)!;
+
+    internal static bool MatchesBlockEntity(BlockEntity blockEntity, byte[] previous)
+        => ReferenceEquals(previous, WriteBlockEntity(blockEntity, previous));
+
+    private static byte[]? WriteBlockEntity(BlockEntity blockEntity, byte[]? comparison)
     {
         ArgumentNullException.ThrowIfNull(blockEntity);
         Dictionary<BlockEntity, int> depths = blockEntitySerializationDepths ??=
@@ -71,21 +110,15 @@ internal static class DirectorReplaySerialization
             blockEntity.ToTreeAttributes(tree);
             CaptureAnimations(blockEntity, tree);
             ReplayMechanicalPowerState.Capture(blockEntity, tree);
-            using MemoryStream stream = new();
-            using BinaryWriter writer = new(stream);
-            tree.ToBytes(writer);
-            writer.Flush();
-            return stream.ToArray();
+            var buffer = SnapshotBuffer.Rent();
+            tree.ToBytes(buffer.Writer);
+            return buffer.Finish(comparison);
         }
         finally
         {
             if (depth == 0)
             {
                 depths.Remove(blockEntity);
-                if (depths.Count == 0)
-                {
-                    blockEntitySerializationDepths = null;
-                }
             }
             else
             {
@@ -438,11 +471,9 @@ internal static class DirectorReplaySerialization
     public static byte[] SerializeParticle(IParticlePropertiesProvider provider)
     {
         ArgumentNullException.ThrowIfNull(provider);
-        using MemoryStream stream = new();
-        using BinaryWriter writer = new(stream);
-        provider.ToBytes(writer);
-        writer.Flush();
-        return stream.ToArray();
+        var buffer = SnapshotBuffer.Rent();
+        provider.ToBytes(buffer.Writer);
+        return buffer.Finish()!;
     }
 
     public static DirectorReplayBlockEntitySnapshot CaptureBlockEntity(

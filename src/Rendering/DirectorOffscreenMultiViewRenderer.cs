@@ -36,6 +36,7 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
     private List<IDirectorOffscreenFrameSink> sinks = new();
     private List<IDirectorOffscreenPassRenderer> contributors = new();
     private long physicalFrameNumber;
+    private long skippedLiveFrames;
     private DirectorOpenGlFramebufferApi? framebufferApi;
     private bool enabled;
     private bool rendering;
@@ -126,6 +127,32 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
         {
             ThrowIfDisposed();
             views = normalized;
+        }
+    }
+
+    internal bool ShouldRenderLivePlayer(DirectorOffscreenCameraPose pose, bool previewCurrentView)
+    {
+        if (game.EntityPlayer is not { } player || player.Pos.Dimension != pose.Dimension) return false;
+        if (previewCurrentView && game.player.CameraMode == EnumCameraMode.FirstPerson) return false;
+        // Test the lens against the actor every frame: a locked camera must see
+        // the player again as soon as they step out of their own shot.
+        if (CameraInsideSleeper(player, pose)) return false;
+        var origin = player.MountedOn?.SeatPosition ?? player.Pos;
+        double dx = pose.X - origin.X, dy = pose.Y - origin.Y, dz = pose.Z - origin.Z;
+        var box = player.SelectionBox;
+        double radius = Math.Max(.55, Math.Max(box?.XSize ?? 0, box?.ZSize ?? 0) * .5 + .2);
+        double height = Math.Max(box?.Y2 ?? 1.8, player.LocalEyePos.Y + .25);
+        return dy < -.15 || dy > height + .15 || dx * dx + dz * dz > radius * radius;
+    }
+
+    internal void SetLiveView(DirectorOffscreenViewRequest request)
+    {
+        var view = NormalizeView(request);
+        lock (sync)
+        {
+            ThrowIfDisposed();
+            views.Clear();
+            views.Add(view);
         }
     }
 
@@ -229,13 +256,18 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
         try
         {
             ReconcileTargets(frameViews);
-            // OBS can skip drawing a view without interrupting the player's turn.
+            // Live capture can skip drawing a view without interrupting the player's turn.
             // Account for game time once, before filtering or visiting cameras.
             localPlayerAnimation.BeginFrame(frameViews, frameNumber, frameDeltaTime);
             DirectorLiveOffscreenSession? liveSession = DirectorLiveOffscreenRuntime.Session;
-            if (liveSession is not null)
+            if (liveSession is not null && frameViews.Count > 0)
+            {
                 frameViews.RemoveAll(view => !framePreviewIds.Contains(view.ViewId)
-                    && !liveSession.ShouldRenderView(this, view.ViewId));
+                    && !liveSession.ShouldRenderView(this, view));
+                // Pacing gaps are not visibility gaps. Reinitializing detached animators
+                // on every output frame would lose progress for off-camera entities.
+                if (frameViews.Count == 0) skippedLiveFrames++;
+            }
             if (frameViews.Count == 0)
             {
                 return;
@@ -245,18 +277,21 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
             {
                 independentPlayerRenderer.Prepare(frameNumber);
             }
+            // Each view restores the same main-camera state in its finally block.
             DirectorOffscreenEngineState baseline = DirectorOffscreenEngineState.Capture(capi, game);
             float[] clearColor = ClearColor();
             foreach (DirectorOffscreenViewRequest view in frameViews)
             {
                 try
                 {
-                    baseline.Restore();
+                    if (ReferenceEquals(view, frameViews[0])) baseline.PrepareRenderBoundary();
                     RenderView(
+                        baseline,
+                        ReferenceEquals(view, frameViews[0]) && liveSession?.OwnsView(this, view) == true,
                         view,
                         targets[view.ViewId],
                         frameNumber,
-                        liveSession?.RenderDelta(this, view.ViewId, frameDeltaTime) ?? frameDeltaTime,
+                        liveSession?.RenderDelta(this, view, frameDeltaTime) ?? frameDeltaTime,
                         frameSinks,
                         frameContributors,
                         clearColor);
@@ -292,6 +327,8 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
     }
 
     private void RenderView(
+        DirectorOffscreenEngineState state,
+        bool canReuseMainShadows,
         DirectorOffscreenViewRequest view,
         ViewTarget target,
         long frameNumber,
@@ -302,24 +339,28 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
     {
         long captureMilliseconds = view.CaptureClockMilliseconds ?? game.ElapsedMilliseconds;
         using IDisposable scope = DirectorOffscreenRenderRuntime.Enter(view, frameNumber);
-        DirectorOffscreenEngineState state = DirectorOffscreenEngineState.Capture(capi, game);
         FrameBufferRef primary = game.Platform.FrameBuffers[(int)EnumFrameBuffer.Primary];
-        state.Apply(view, primary, clearColor);
+        bool shadowsEnabled = game.AmbientManager.ShadowQuality > 0
+            && capi.Render.ShaderUniforms.DropShadowIntensity > .01f;
+        bool drawShadows = shadowsEnabled && !(canReuseMainShadows && state.TryReuseMainShadows(view.Pose));
+        state.Apply(view, primary, clearColor, clearTarget: !drawShadows);
         using IDisposable? playerRendererScope = UseIndependentPlayerRenderer && view.RenderLocalPlayer
             ? independentPlayerRenderer.Enter()
             : null;
         using IDisposable entityAnimationScope = entityAnimationScheduler.EnterView(
             view,
-            frameNumber,
-            frameDeltaTime);
+            frameNumber - skippedLiveFrames,
+            frameDeltaTime,
+            drawShadows);
         using IDisposable? localPlayerAnimationScope = localPlayerAnimation.Enter(view);
 
         DirectorOffscreenEngineBindings.RenderLiquidDepth(game);
-        RenderShadows();
-
-        // Shadow passes leave their own frustum and matrices active. Reapply the
-        // director camera and clear only the primary color/depth target.
-        state.Apply(view, primary, clearColor);
+        if (drawShadows)
+        {
+            RenderShadows();
+            // Shadow passes replace the camera frustum and matrices.
+            state.Apply(view, primary, clearColor);
+        }
         DirectorOffscreenPointLights.Apply(capi, game, view.Pose);
         PrepareEntityVisibility(view);
 
@@ -391,12 +432,6 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
 
     private void RenderShadows()
     {
-        if (game.AmbientManager.ShadowQuality <= 0
-            || capi.Render.ShaderUniforms.DropShadowIntensity <= 0.01f)
-        {
-            return;
-        }
-
         game.TriggerRenderStage(EnumRenderStage.ShadowFar, 0f);
         game.TriggerRenderStage(EnumRenderStage.ShadowFarDone, 0f);
         if (game.AmbientManager.ShadowQuality > 1)
@@ -435,7 +470,7 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
             bool visible = view.RenderEntities
                 && VSDirector.Runtime.DirectorCreationRuntime.Current?.ShouldHideEntity(entity) != true
                 && entity.Pos.Dimension == view.Pose.Dimension
-                && (!isLocalPlayer || view.RenderLocalPlayer)
+                && (!isLocalPlayer || (view.RenderLocalPlayer && !CameraInsideSleeper(game.EntityPlayer, view.Pose)))
                 && (replay is null
                     || (!replay.IsLiveEntitySuppressed(entity)
                         && replay.ShouldRenderReplayEntity(entity.EntityId)))
@@ -452,6 +487,15 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
                 renderer.BeforeRender(0f);
             }
         }
+    }
+
+    internal static bool CameraInsideSleeper(EntityPlayer player, DirectorOffscreenCameraPose pose)
+    {
+        if (player.MountedOn is not { SuggestedAnimation.Code: "sleep" } bed) return false;
+        var seat = bed.SeatPosition;
+        // The bed anchor is at the centre of the two-block sleeping surface.
+        double dx = pose.X - seat.X, dz = pose.Z - seat.Z;
+        return Math.Abs(pose.Y - seat.Y) < .75 && dx * dx + dz * dz < 1.1 * 1.1;
     }
 
     private static void RenderContributors(
@@ -479,6 +523,14 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
 
     private void ReconcileTargets(IReadOnlyList<DirectorOffscreenViewRequest> frameViews)
     {
+        if (frameViews.Count == 1 && targets.Count == 1
+            && targets.TryGetValue(frameViews[0].ViewId, out var current)
+            && current.FrameBuffer.Width == frameViews[0].Width
+            && current.FrameBuffer.Height == frameViews[0].Height)
+        {
+            return;
+        }
+
         HashSet<Guid> active = frameViews.Select(view => view.ViewId).ToHashSet();
         foreach (Guid stale in targets.Keys.Where(id => !active.Contains(id)).ToArray())
         {
@@ -834,7 +886,7 @@ internal sealed class DirectorOffscreenLocalPlayerAnimationContext : IDisposable
             if (frameNumber != lastRequestedFrame + 1)
             {
                 // A real break in capture also invalidates the native controller's
-                // in-progress turn. Skipped OBS output frames still visit BeginFrame.
+                // in-progress turn. Skipped live output frames still visit BeginFrame.
                 controller = null;
                 pendingDelta = 0f;
             }

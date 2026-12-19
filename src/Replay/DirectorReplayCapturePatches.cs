@@ -1594,6 +1594,14 @@ internal static class ReplayClientSoundStartCapturePatch
 [HarmonyPatch(typeof(ClientMain), nameof(ClientMain.LoadSound), new[] { typeof(SoundParams) })]
 internal static class ReplayLoadedSoundRegistrationPatch
 {
+    [HarmonyPrefix]
+    private static bool Prefix(SoundParams sound, ref ILoadedSound? __result)
+    {
+        if (DirectorReplayRuntime.Manager?.CreateSuppressedWorldLoop(sound) is not { } loop) return true;
+        __result = loop;
+        return false;
+    }
+
     [HarmonyPostfix]
     private static void Postfix(SoundParams sound, ILoadedSound? __result)
         => DirectorReplayRuntime.Manager?.RegisterReplayLoadedSound(__result, sound);

@@ -86,6 +86,14 @@ internal static class DirectorOffscreenEngineBindings
             return Array.Empty<EntityRenderer>();
         }
 
+        // Avoid boxing every long key through IDictionary on each visibility pass.
+        if (dictionary is Dictionary<long, EntityRenderer> typed)
+        {
+            var snapshot = typed.Values.ToArray();
+            if (Array.IndexOf(snapshot, null) < 0) return snapshot;
+            return Array.FindAll(snapshot, static renderer => renderer is not null);
+        }
+
         List<EntityRenderer> renderers = new(dictionary.Count);
         foreach (DictionaryEntry entry in dictionary)
         {
@@ -426,7 +434,7 @@ internal sealed class DirectorOffscreenEngineState
     private readonly int renderedTriangles;
     private readonly int availableTriangles;
     private readonly int renderedEntities;
-    private readonly IReadOnlyList<EntityVisibility> entityVisibility;
+    private readonly EntityVisibility[] entityVisibility;
     private readonly AmbientBlendState ambientBlendState;
     private readonly WaterModifierState? waterModifierState;
     private readonly WaterModifierState? deepWaterModifierState;
@@ -471,22 +479,73 @@ internal sealed class DirectorOffscreenEngineState
         ambientBlendState = AmbientBlendState.Capture(game.AmbientManager);
         waterModifierState = CaptureModifier("water");
         deepWaterModifierState = CaptureModifier("deepwater");
-        entityVisibility = DirectorOffscreenEngineBindings
-            .GetEntityRenderers(game)
-            .Select(renderer => new EntityVisibility(
-                renderer.entity,
-                renderer.entity.IsRendered,
-                renderer.entity.IsShadowRendered))
-            .ToArray();
+        var renderers = DirectorOffscreenEngineBindings.GetEntityRenderers(game);
+        entityVisibility = new EntityVisibility[renderers.Count];
+        for (int i = 0; i < renderers.Count; i++)
+        {
+            var entity = renderers[i].entity;
+            entityVisibility[i] = new EntityVisibility(entity, entity.IsRendered, entity.IsShadowRendered);
+        }
     }
 
     internal static DirectorOffscreenEngineState Capture(ICoreClientAPI capi, ClientMain game)
         => new(capi, game);
 
+    private ShadowTranslation farShadow, nearShadow;
+
+    internal bool TryReuseMainShadows(DirectorOffscreenCameraPose pose)
+    {
+        // The game's shadow maps are centred on EntityPlayer.CameraPos (not
+        // CameraEyePos). Preserve their coverage by limiting reuse to nearby
+        // views, and translate from the offscreen origin to the original one.
+        DefaultShaderUniforms uniforms = capi.Render.ShaderUniforms;
+        bool near = game.AmbientManager.ShadowQuality > 1;
+        double range = near ? uniforms.ShadowRangeNear : uniforms.ShadowRangeFar;
+        double dx = pose.X - entityCameraPosition.X;
+        double dy = pose.Y + pose.Dimension * 32768d - entityCameraPosition.Y;
+        double dz = pose.Z - entityCameraPosition.Z;
+        double limit = Math.Min(12d, range * .25d);
+        if (limit <= 0 || dx * dx + dy * dy + dz * dz > limit * limit
+            || uniforms.ToShadowMapSpaceMatrixFar is not { Length: 16 } far || far[15] != 1f
+            || (near && (uniforms.ToShadowMapSpaceMatrixNear is not { Length: 16 } matrix || matrix[15] != 1f)))
+            return false;
+
+        farShadow = new ShadowTranslation(far, dx, dy, dz);
+        if (near) nearShadow = new ShadowTranslation(uniforms.ToShadowMapSpaceMatrixNear, dx, dy, dz);
+        return true;
+    }
+
+    // Both terrain and entity shaders refer to the engine-owned arrays. Restore
+    // the exact original elements after this pass, including exceptional exits.
+    private readonly struct ShadowTranslation
+    {
+        private readonly float[]? matrix;
+        private readonly float x, y, z;
+
+        internal ShadowTranslation(float[] matrix, double dx, double dy, double dz)
+        {
+            this.matrix = matrix;
+            x = matrix[12];
+            y = matrix[13];
+            z = matrix[14];
+            for (int i = 0; i < 3; i++)
+                matrix[12 + i] += (float)(dx * matrix[i] + dy * matrix[i + 4] + dz * matrix[i + 8]);
+        }
+
+        internal void Restore()
+        {
+            if (matrix is null) return;
+            matrix[12] = x;
+            matrix[13] = y;
+            matrix[14] = z;
+        }
+    }
+
     internal void Apply(
         DirectorOffscreenViewRequest view,
         FrameBufferRef target,
-        float[] clearColor)
+        float[] clearColor,
+        bool clearTarget = true)
     {
         DirectorOffscreenCameraPose pose = view.Pose;
         double yaw = pose.Yaw * Math.PI / 180d;
@@ -557,7 +616,7 @@ internal sealed class DirectorOffscreenEngineState
 
         game.Platform.CurrentFrameBuffer = target;
         game.Platform.GlViewport(0, 0, target.Width, target.Height);
-        game.Platform.ClearFrameBuffer(target, clearColor, clearDepthBuffer: true, clearColorBuffers: true);
+        if (clearTarget) game.Platform.ClearFrameBuffer(target, clearColor, clearDepthBuffer: true, clearColorBuffers: true);
         game.Platform.GlEnableDepthTest();
         game.Platform.GlDepthMask(flag: true);
         game.Platform.GlCullFaceBack();
@@ -597,7 +656,14 @@ internal sealed class DirectorOffscreenEngineState
         return (view, origin, new Vec3f((float)-origin[2], (float)-origin[6], (float)-origin[10]));
     }
 
-    internal void Restore()
+    internal void PrepareRenderBoundary()
+    {
+        StopActiveShader();
+        game.Platform.GlToggleBlend(on: true);
+        game.Platform.GlDepthFunc(EnumDepthFunction.Less);
+    }
+
+    private void StopActiveShader()
     {
         try
         {
@@ -606,7 +672,14 @@ internal sealed class DirectorOffscreenEngineState
         catch
         {
         }
+    }
 
+    internal void Restore()
+    {
+        nearShadow.Restore();
+        farShadow.Restore();
+        nearShadow = farShadow = default;
+        StopActiveShader();
         camera.Restore(game.MainCamera);
         game.EntityPlayer.CameraPos.Set(entityCameraPosition);
         if (game.player is not null)

@@ -5,6 +5,9 @@ using Vintagestory.API.Common;
 using Vintagestory.API.Common.Entities;
 using Vintagestory.Client.NoObf;
 using VSDirector;
+using VSDirector.Rendering;
+using Vintagestory.API.MathTools;
+using Vintagestory.GameContent;
 
 internal static class DirectorOffscreenPoseChecks
 {
@@ -77,5 +80,68 @@ internal static class DirectorOffscreenPoseChecks
         Begin(20);
         if (Render(2f).Body != 2f) throw new Exception("A new capture reused the preceding take's body yaw.");
         Console.WriteLine("PASS native third-person body follow across OBS gaps and multiple views");
+        CheckBed(entity, client);
+        var translation = typeof(VSDirectorModSystem).Assembly.GetType(
+            "VSDirector.Rendering.DirectorOffscreenEngineState+ShadowTranslation", true)!;
+        float[] matrix = [0, 2, 0, 0, -1, 0, 0, 0, 0, 0, .5f, 0, .5f, .5f, .5f, 1];
+        var original = (float[])matrix.Clone();
+        var shift = Activator.CreateInstance(translation, System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.NonPublic, null, [matrix, 1d, 2d, 3d], null)!;
+        if (matrix[12] != -1.5f || matrix[13] != 2.5f || matrix[14] != 2f)
+            throw new Exception("Offscreen shadows shifted relative to terrain.");
+        AccessTools.Method(translation, "Restore").Invoke(shift, null);
+        if (!matrix.SequenceEqual(original)) throw new Exception("Main view shadow matrix changed.");
+        Console.WriteLine("PASS camera-relative shadow map translation and exact restoration");
+    }
+
+    private static void CheckBed(Player entity, ClientPlayer client)
+    {
+        var assembly = typeof(VSDirectorModSystem).Assembly;
+        var seat = new EntityPos(11, 12, 13);
+        var animation = new AnimationMetaData { Code = "sleep" };
+        var controls = new EntityControls();
+        var bed = ProbeDispatchProxy.Create<IMountableSeat>((method, _) => method.Name switch
+        {
+            "get_SuggestedAnimation" => animation, "get_SeatPosition" => seat, "get_Controls" => controls,
+            _ => ProbeDispatchProxy.DefaultValue(method.ReturnType)
+        });
+        AccessTools.PropertySetter(typeof(EntityAgent), "MountedOn").Invoke(entity, [bed]);
+        var renderer = (EntityPlayerShapeRenderer)RuntimeHelpers.GetUninitializedObject(typeof(EntityPlayerShapeRenderer));
+        AccessTools.Field(typeof(EntityRenderer), "entity").SetValue(renderer, entity);
+        var enter = AccessTools.Method(assembly.GetType("VSDirector.Rendering.DirectorOffscreenRenderRuntime"), "Enter");
+        var correct = AccessTools.Method(assembly.GetType("VSDirector.Rendering.DirectorOffscreenSeatOffsetPatch"), "Postfix");
+        var offset = new Vec3f();
+        var view = new DirectorOffscreenViewRequest { RenderLocalPlayer = true, Pose = new(1, 2, 3, 0, 0, 0, 0, 70) };
+        correct.Invoke(null, [renderer, offset]);
+        if (offset.Length() != 0) throw new Exception("Bed offset leaked into main camera.");
+        using ((IDisposable)enter.Invoke(null, [view, 1L])!) correct.Invoke(null, [renderer, offset]);
+        if (offset.X != 10 || offset.Y != 10 || offset.Z != 10 || entity.MountedOn != bed)
+            throw new Exception("Offscreen sleeper must stay on the bed, away from the lens.");
+        var inside = AccessTools.Method(typeof(DirectorOffscreenMultiViewRenderer), "CameraInsideSleeper");
+        var close = view.Pose with { X = 11, Y = 12.3, Z = 13 };
+        if (inside.Invoke(null, [entity, view.Pose]) is not false || inside.Invoke(null, [entity, close]) is not true)
+            throw new Exception("Incorrect near-camera sleeper visibility.");
+
+        var controllerType = assembly.GetType("VSDirector.Runtime.DirectorCameraController", true)!;
+        var controller = RuntimeHelpers.GetUninitializedObject(controllerType);
+        var game = (ClientMain)RuntimeHelpers.GetUninitializedObject(typeof(ClientMain));
+        game.player = client;
+        AccessTools.Field(controllerType, "game").SetValue(controller, game);
+        var stand = AccessTools.Method(controllerType, "PrepareStandingPose");
+        var wake = AccessTools.Method(controllerType, "TakeBedControlsForWakeUp");
+        entity.Controls.FloorSitting = true;
+        stand.Invoke(controller, null);
+        if (entity.Controls.FloorSitting || wake.Invoke(controller, null) != controls || wake.Invoke(controller, null) != null)
+            throw new Exception("Free camera did not clear sitting and request a single wake-up.");
+        animation.Code = "ride";
+        offset.Set(0, 0, 0);
+        using ((IDisposable)enter.Invoke(null, [view, 2L])!) correct.Invoke(null, [renderer, offset]);
+        if (offset.X != 10 || offset.Y != 10 || offset.Z != 10)
+            throw new Exception("Mounted actor appeared at the lens instead of the seat.");
+        stand.Invoke(controller, null);
+        if (wake.Invoke(controller, null) != null || inside.Invoke(null, [entity, close]) is not false)
+            throw new Exception("A non-bed mount was treated as a sleeper.");
+        RuntimeHelpers.RunClassConstructor(assembly.GetType("VSDirector.Runtime.PlayerControlTickPatch", true)!.TypeHandle);
+        Console.WriteLine("PASS bed offset, near clipping, free-camera standing and non-bed mounts");
     }
 }

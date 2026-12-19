@@ -104,7 +104,8 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
     internal IDisposable EnterView(
         DirectorOffscreenViewRequest view,
         long physicalFrameNumber,
-        float frameDeltaTime)
+        float frameDeltaTime,
+        bool drawShadows)
     {
         if (disposed || !view.RenderEntities)
         {
@@ -151,7 +152,7 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
                 entity.Pos.InternalY,
                 entity.Pos.Z,
                 radius);
-            if (!inOffscreenFrustum && !entity.IsRendered && !entity.IsShadowRendered)
+            if (!inOffscreenFrustum && (!drawShadows || (!entity.IsRendered && !entity.IsShadowRendered)))
             {
                 continue;
             }
@@ -247,9 +248,6 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
                     remoteClientPlayer.OverrideCameraMode = EnumCameraMode.ThirdPerson;
                 }
 
-                state.OffscreenRendererState.Apply(renderer);
-                primaryRendererResources.Apply(renderer);
-                state.OffscreenEntityState.Apply(entity);
                 bool resetAfterGap = state.LastRendererAdvancedFrame == long.MinValue
                     || physicalFrameNumber < state.LastRendererAdvancedFrame
                     || physicalFrameNumber - state.LastRendererAdvancedFrame > 1;
@@ -257,10 +255,10 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
                 {
                     state.OffscreenRendererState = primaryRendererState;
                     state.OffscreenEntityState = primaryEntityState;
-                    state.OffscreenRendererState.Apply(renderer);
-                    primaryRendererResources.Apply(renderer);
-                    state.OffscreenEntityState.Apply(entity);
                 }
+                state.OffscreenRendererState.Apply(renderer);
+                primaryRendererResources.Apply(renderer);
+                state.OffscreenEntityState.Apply(entity);
 
                 if (state.LastRendererAdvancedFrame != physicalFrameNumber)
                 {
@@ -651,12 +649,9 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
 
     private void PruneStates(long physicalFrameNumber)
     {
-        foreach (Entity stale in states
-            .Where(pair => physicalFrameNumber - pair.Value.LastSeenFrame > 120)
-            .Select(pair => pair.Key)
-            .ToArray())
+        foreach (var (entity, state) in states)
         {
-            states.Remove(stale);
+            if (physicalFrameNumber - state.LastSeenFrame > 120) states.Remove(entity);
         }
     }
 
@@ -953,6 +948,7 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
 
     private sealed class RendererStateSnapshot
     {
+        private static readonly RendererStateSnapshot Empty = new([], false);
         private readonly FieldValue[] values;
         private readonly bool resources;
 
@@ -980,21 +976,25 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
 
         private static RendererStateSnapshot Capture(
             EntityRenderer renderer,
-            IReadOnlyList<FieldInfo> fields,
+            FieldInfo[] fields,
             bool resources)
         {
-            List<FieldValue> values = new(fields.Count);
+            if (fields.Length == 0) return Empty;
+            var values = new FieldValue[fields.Length];
+            int count = 0;
             foreach (FieldInfo field in fields)
             {
                 try
                 {
-                    values.Add(new FieldValue(field, CloneValue(field.GetValue(renderer))));
+                    var value = CloneValue(field.GetValue(renderer));
+                    values[count++] = new FieldValue(field, value);
                 }
                 catch
                 {
                 }
             }
-            return new RendererStateSnapshot(values.ToArray(), resources);
+            if (count != values.Length) Array.Resize(ref values, count);
+            return new RendererStateSnapshot(values, resources);
         }
 
         internal void Apply(EntityRenderer renderer)
@@ -1043,9 +1043,7 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
         private static object? CloneValue(object? value)
             => value switch
             {
-                float[] array => array.ToArray(),
-                double[] array => array.ToArray(),
-                int[] array => array.ToArray(),
+                float[] or double[] or int[] => ((Array)value).Clone(),
                 Matrixf matrix => new Matrixf(matrix.Values),
                 Vec3f vector => new Vec3f(vector.X, vector.Y, vector.Z),
                 Vec4f vector => new Vec4f(vector.X, vector.Y, vector.Z, vector.W),

@@ -19,8 +19,10 @@ internal sealed class DirectorPauseControls(GuiComposer composer, VSDirectorModS
     private const double ButtonGap = 6;
     private const double WindowHorizontalPadding = 32;
     private static readonly string[] ActionLabels =
-        ["escape-replay-record", "escape-stop-recording", "escape-offscreen-render", "escape-stop-offscreen-recording", "escape-create-camera"];
+        ["escape-replay-record", "escape-stop-recording", "escape-offscreen-render",
+         "escape-start-offscreen-recording", "escape-cancel-offscreen", "escape-stop-offscreen-recording", "escape-create-camera"];
     private bool disposed;
+    private readonly bool showsCancel = owner.IsLiveOffscreenPrepared;
     private float refreshDelay;
     private string[] sourceValues = [""];
     private string[] sourceNames = [L("escape-offscreen-source-placeholder")];
@@ -82,11 +84,24 @@ internal sealed class DirectorPauseControls(GuiComposer composer, VSDirectorModS
         }
         if ((VisiblePermissions & OffscreenPermissions) != 0)
         {
-            if (owner.HasPermission(DirectorPermission.OffscreenSavedSources))
+            if (showsCancel)
+                Button("pause-cancel-preview", "escape-cancel-offscreen", 0, y, fieldWidth, unused =>
+                {
+                    if (owner.IsLiveOffscreenPrepared) owner.TryStopLiveOffscreenRecording(out _);
+                    return true;
+                });
+            else if (owner.HasPermission(DirectorPermission.OffscreenSavedSources))
                 GuiComposerHelpers.AddDropDown(composer, sourceValues, sourceNames, 0, null,
                     ElementBounds.Fixed(0, y + (height - 30) / 2, fieldWidth, 30), OffscreenSourceKey);
-            Button("pause-offscreen", owner.CanStopLiveOffscreen ? "escape-stop-offscreen-recording" : "escape-offscreen-render",
-                fieldWidth + ButtonGap, y, actionWidth, actions[3]);
+            Button("pause-offscreen", owner.OffscreenActionLabel,
+                fieldWidth + ButtonGap, y, actionWidth, menu =>
+                {
+                    // A connection can finish between refreshes. Never interpret a
+                    // click on the old Cancel label as consent to start recording.
+                    if (menu.GetElement("pause-offscreen") is GuiElementTextButton button
+                        && button.Text == L(owner.OffscreenActionLabel)) return actions[3](menu);
+                    return true;
+                });
             y += pitch;
         }
         if (owner.HasPermission(DirectorPermission.CameraLibrary))
@@ -113,6 +128,7 @@ internal sealed class DirectorPauseControls(GuiComposer composer, VSDirectorModS
         // Added after the controls, so their native textures and bounds already exist.
         (composer.GetElement(ReplayNameKey) as GuiElementTextInput)?.SetPlaceHolderText(L("replay-name-placeholder"));
         (composer.GetElement(CameraNameKey) as GuiElementTextInput)?.SetPlaceHolderText(L("escape-camera-name-placeholder"));
+        if (owner.IsLiveOffscreenBusy) SelectSource(owner.LiveOffscreenSourceValue);
         Refresh();
     }
 
@@ -129,16 +145,29 @@ internal sealed class DirectorPauseControls(GuiComposer composer, VSDirectorModS
 
     private void Refresh()
     {
-        bool recording = owner.HasEscapeMenuPrimaryRecording, offscreen = owner.CanStopLiveOffscreen;
+        bool recording = owner.HasEscapeMenuPrimaryRecording, offscreen = owner.IsLiveOffscreenBusy;
+        if (showsCancel != owner.IsLiveOffscreenPrepared)
+        {
+            // Swap the source selector and cancel action outside the composer's render loop.
+            composer.Api.Event.EnqueueMainThreadTask(() =>
+            {
+                if (disposed || showsCancel == owner.IsLiveOffscreenPrepared
+                    || Runtime.DirectorEscapeMenuRuntime.Dialog is not { } dialog) return;
+                string replayName = ReplayName, cameraName = CameraName;
+                Runtime.DirectorEscapeMenuComposePatch.BuildWindow(dialog);
+                Runtime.DirectorEscapeMenuRuntime.Controls?.RestoreNames(replayName, cameraName);
+            }, "vsdirector-refresh-offscreen-menu");
+        }
         bool capture = owner.HasPermission(DirectorPermission.ReplayCapture);
         Enabled(ReplayNameKey, capture && !recording && owner.CanStartEscapeMenuReplayRecording);
         Button("pause-record", recording ? "escape-stop-recording" : "escape-replay-record",
             capture && (recording || owner.CanStartEscapeMenuReplayRecording));
         Button("pause-playback", owner.IsReplayPaused ? "escape-resume-replay" : "escape-pause-replay", owner.IsReplayPlaying);
         Enabled("pause-exit", owner.IsReplayPlaying);
-        Button("pause-offscreen", offscreen ? "escape-stop-offscreen-recording" : "escape-offscreen-render",
-            offscreen || (owner.CanStartEscapeMenuLiveOffscreen
-                && (owner.HasPermission(DirectorPermission.OffscreenCurrentView) || SelectedSource.Length > 0)));
+        Enabled("pause-cancel-preview", owner.IsLiveOffscreenPrepared);
+        Button("pause-offscreen", owner.OffscreenActionLabel,
+            showsCancel == owner.IsLiveOffscreenPrepared && (offscreen || (owner.CanStartEscapeMenuLiveOffscreen
+                && (owner.HasPermission(DirectorPermission.OffscreenCurrentView) || SelectedSource.Length > 0))));
         bool cameraEnabled = owner.IsWorldReady && owner.HasPermission(DirectorPermission.CameraLibrary);
         Enabled(CameraNameKey, cameraEnabled);
         Enabled("pause-create-camera", cameraEnabled);
@@ -191,6 +220,12 @@ internal sealed class DirectorPauseControls(GuiComposer composer, VSDirectorModS
         RefreshSources();
         if (composer.GetElement(OffscreenSourceKey) is GuiElementDropDown select)
             select.SetSelectedIndex(Math.Max(0, Array.IndexOf(sourceValues, value)));
+    }
+
+    private void RestoreNames(string replay, string camera)
+    {
+        (composer.GetElement(ReplayNameKey) as GuiElementTextInput)?.SetDirectorValue(replay);
+        (composer.GetElement(CameraNameKey) as GuiElementTextInput)?.SetDirectorValue(camera);
     }
 
     internal void ClearCameraName() => (composer.GetElement(CameraNameKey) as GuiElementTextInput)?.SetDirectorValue("");

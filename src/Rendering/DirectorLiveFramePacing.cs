@@ -1,6 +1,6 @@
 namespace VSDirector.Rendering;
 
-internal static class DirectorObsFramePacing
+internal static class DirectorLiveFramePacing
 {
     internal static bool IsDue(long elapsedMilliseconds, int framesPerSecond, ref long lastSlot)
     {

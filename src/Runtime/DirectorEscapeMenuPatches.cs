@@ -118,7 +118,8 @@ internal static class DirectorEscapeMenuComposePatch
     private static bool ToggleOffscreenRendering(GuiComposer composer)
     {
         if (DirectorEscapeMenuRuntime.Owner is not { } owner) return true;
-        if (owner.CanStopLiveOffscreen) owner.TryStopLiveOffscreenRecording(out _);
+        if (owner.IsLiveOffscreenPrepared) owner.StartPreparedLiveOffscreenRecording();
+        else if (owner.IsLiveOffscreenBusy) owner.TryStopLiveOffscreenRecording(out _);
         else
         {
             string source = DirectorEscapeMenuRuntime.Controls?.SelectedSource ?? "";

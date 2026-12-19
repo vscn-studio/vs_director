@@ -51,6 +51,14 @@ New recordings identify the game version and native payload layout. Director sto
 
 Each new replay preset creates one collapsible timeline group. Expand it to edit individual elements, or disable/delete the group to manage the entire preset. Weather, sky and composition effects are timeline elements that leave the scene defaults intact. Ctrl+Z and Ctrl+Shift+Z undo and redo replay edits throughout the workspace; text fields retain their own text undo. Existing ungrouped edits remain editable. Replay title cards and fade overlays currently appear in the on-screen preview and are not included in offscreen export.
 
+### Offscreen preview and recording
+
+Select OBS as the backend, enable OBS WebSocket, and click **Prepare offscreen** in the pause menu. Leave the source blank to preview the current view in OBS. Close the menu and adjust the shot using the player view or free camera. Reopen the menu and click **Start recording** to lock the angle. A selected camera path stays at its first keyframe until recording starts. Click **Cancel preview** to exit without recording.
+
+OBS previews run at up to 30 fps. Recording uses the configured offscreen frame rate. A preview of the current first-person view hides your character. Once the shot is locked, the character stays hidden while the camera intersects the model and reappears when you step away.
+
+With FFmpeg, **Start recording** writes directly to MP4. Live capture converts frames to NV12 on the GPU to reduce data transfer and falls back to BGRA when needed. Both backends reuse the main view’s shadow maps for nearby cameras. Each offscreen view still requires another scene render. If the game stutters, try keeping quality at 18 and setting offscreen output to 30 fps. Lower the output resolution if needed.
+
 ## Creation workspace
 
 The default layout places **Objects** and **Content** on the left, **Tools** and **Properties** on the right, the game viewport in the center, and the timeline below. Windows can be moved and docked. Optional View, Bones, IK, and Actions windows initially float.

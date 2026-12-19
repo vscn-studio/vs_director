@@ -1407,7 +1407,8 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
         if ((entity is EntityItem || IsFallingBlockEntity(entity))
             && entity.EntityId >= 0
-            && !active.Bindings.Any(binding => !binding.IsGhost && ReferenceEquals(binding.Entity, entity))
+            && !(active.BindingsByEntityId.TryGetValue(entity.EntityId, out var binding)
+                && !binding.IsGhost && ReferenceEquals(binding.Entity, entity))
             && WithinCapturedWorld(active.Document, entity.Pos.AsBlockPos))
         {
             return true;
@@ -4463,6 +4464,8 @@ internal sealed partial class DirectorReplayManager : IDisposable
         {
             if (active is not null)
             {
+                active.Document.Pages?.SetPlaybackAdvancing(false);
+                active.WorldLoops.Closed = true;
                 ResetReplaySounds(active, restoreAtCurrentTime: false);
                 SetApplyingReplayState(true);
                 foreach (ActorBinding binding in active.Bindings)
@@ -5418,7 +5421,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
     internal void CaptureClientSoundStart(ILoadedSound? sound)
     {
-        if (sound is null)
+        if (recording is null || sound is null)
         {
             return;
         }
@@ -5446,9 +5449,18 @@ internal sealed partial class DirectorReplayManager : IDisposable
             ReadSoundLength(sound));
     }
 
+    internal ILoadedSound? CreateSuppressedWorldLoop(SoundParams parameters)
+    {
+        var active = playback;
+        if (active is null || !active.WorldLoops.IsCandidate(parameters)
+            || active.WorldPlayback?.OwnsReplayBlockEntitySound(parameters.Position) != true) return null;
+        active.WorldLoops.Suppressed++;
+        return new DirectorReplayWorldLoop(parameters, active.WorldLoops);
+    }
+
     internal void RegisterReplayLoadedSound(ILoadedSound? sound, SoundParams? parameters)
     {
-        if (sound is null || parameters is null)
+        if (sound is null or DirectorReplayWorldLoop || parameters is null)
         {
             return;
         }
@@ -5461,7 +5473,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
         ReplayLoadedSoundMarker marker = new(Interlocked.Increment(ref nextReplayLoadedSoundId));
         replayLoadedSounds.Add(sound, marker);
         replayLoadedSoundReferences.Add(new WeakReference<ILoadedSound>(sound));
-        if (replayLoadedSoundReferences.Count >= 256)
+        if (replayLoadedSoundReferences.Count >= 256 && replayLoadedSoundReferences.Count % 64 == 0)
         {
             PruneReplayLoadedSoundReferences();
         }
@@ -5625,7 +5637,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
     internal void CaptureReplayLoadedSoundStart(ILoadedSound? sound)
     {
-        if (sound is null || !replayLoadedSounds.TryGetValue(sound, out ReplayLoadedSoundMarker? marker))
+        if (recording is null || sound is null || !replayLoadedSounds.TryGetValue(sound, out ReplayLoadedSoundMarker? marker))
         {
             return;
         }
@@ -5653,6 +5665,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
         {
             marker.PitchOffset = offset;
         }
+        if (recording is null) return;
         CaptureSound(
             sound.Params,
             marker,
@@ -5950,9 +5963,14 @@ internal sealed partial class DirectorReplayManager : IDisposable
         for (int captured = 0; captured < maximum && pendingEntityStateCaptures.Count > 0; captured++)
         {
             long entityId = pendingEntityStateCaptures.Dequeue();
-            Entity? entity = actionWorkflowRecordingGhosts.Keys.FirstOrDefault(candidate =>
-                    candidate.EntityId == entityId)
-                ?? capi.World.GetEntityById(entityId);
+            Entity? entity = null;
+            foreach (var ghost in actionWorkflowRecordingGhosts.Keys)
+            {
+                if (ghost.EntityId != entityId) continue;
+                entity = ghost;
+                break;
+            }
+            entity ??= capi.World.GetEntityById(entityId);
             if (!IsRecordingCaptureEntityEligible(entity))
             {
                 continue;
@@ -6135,8 +6153,6 @@ internal sealed partial class DirectorReplayManager : IDisposable
             recordingEntityActors.Remove(entity.EntityId);
         }
 
-        baseActorKey ??= "entity:" + entity.EntityId;
-        string actorKey = baseActorKey;
         bool reusableTransient = IsReusableTransientCaptureEntity(entity);
         bool canUseTransientReserve = workflowGhost
             || playerUid.Length > 0
@@ -6164,6 +6180,8 @@ internal sealed partial class DirectorReplayManager : IDisposable
             return reusableTrack;
         }
 
+        baseActorKey ??= "entity:" + entity.EntityId;
+        string actorKey = baseActorKey;
         if (actors.ContainsKey(actorKey))
         {
             for (int generation = 2; ; generation++)
@@ -6231,20 +6249,21 @@ internal sealed partial class DirectorReplayManager : IDisposable
         out DirectorReplayActorTrack? track)
     {
         string runtimeType = entity.GetType().FullName ?? entity.GetType().Name;
-        HashSet<string> boundActorKeys = recordingEntityActors.Values
-            .Select(binding => binding.ActorKey)
-            .ToHashSet(StringComparer.Ordinal);
+        // Most spawns have no vacant track. Only check bindings for a
+        // compatible track that is no longer visible.
         foreach ((string actorKey, string recordedType) in recordingReusableActorTypes)
         {
             if (!string.Equals(recordedType, runtimeType, StringComparison.Ordinal)
                 || recordingVisibleActors.Contains(actorKey)
-                || boundActorKeys.Contains(actorKey)
                 || !actors.TryGetValue(actorKey, out track))
             {
                 continue;
             }
 
-            return true;
+            bool bound = false;
+            foreach (var binding in recordingEntityActors.Values)
+                if (binding.ActorKey == actorKey) { bound = true; break; }
+            if (!bound) return true;
         }
 
         track = null;
@@ -6966,17 +6985,15 @@ internal sealed partial class DirectorReplayManager : IDisposable
             foreach (BlockEntity blockEntity in DirectorGameCompatibility.BlockEntities(chunk))
             {
                 BlockPos rawPosition = blockEntity.Pos;
-                BlockPos position = new(rawPosition.X, rawPosition.Y, rawPosition.Z, active.WorldSnapshot.Dimension);
-                BlockKey key = BlockKey.From(position);
+                BlockKey key = new(rawPosition.X, rawPosition.Y, rawPosition.Z, active.WorldSnapshot.Dimension);
                 try
                 {
                     string className = capi.ClassRegistry.GetBlockEntityClass(blockEntity.GetType()) ?? string.Empty;
-                    byte[] data = DirectorReplaySerialization.SerializeBlockEntity(blockEntity);
                     if (!recordingBlockEntities.TryGetValue(key, out CachedBlockEntity cached)
                         || !string.Equals(cached.ClassName, className, StringComparison.Ordinal)
-                        || !cached.Data.AsSpan().SequenceEqual(data))
+                        || !DirectorReplaySerialization.MatchesBlockEntity(blockEntity, cached.Data))
                     {
-                        CaptureBlockEvent(active, position, recordingElapsedSeconds);
+                        CaptureBlockEvent(active, key.ToBlockPos(), recordingElapsedSeconds);
                     }
                 }
                 catch (Exception exception)
@@ -7529,6 +7546,20 @@ internal sealed partial class DirectorReplayManager : IDisposable
             return;
         }
 
+        if (ReplayItemFields.For(renderer) is { } fields)
+        {
+            long now = capi.World.ElapsedMilliseconds;
+            sample.HasItemRenderState = true;
+            sample.ItemRenderElapsedMilliseconds = Math.Max(0L, now);
+            sample.ItemTouchGroundAgeMilliseconds = Math.Clamp(now - fields.TouchGround(renderer), 0L, 86_400_000L);
+            sample.ItemScaleRandom = fields.Scale(renderer);
+            sample.ItemYawRandom = fields.Yaw(renderer);
+            sample.ItemRenderXAngle = fields.X(renderer);
+            sample.ItemRenderYAngle = fields.Y(renderer);
+            sample.ItemRenderZAngle = fields.Z(renderer);
+            sample.ItemRenderAccumulator = fields.Accum(renderer);
+            return;
+        }
         Type rendererType = renderer.GetType();
         if (!TryGetRendererField(rendererType, renderer, "touchGroundMS", out long touchGroundMs)
             || !TryGetRendererField(rendererType, renderer, "scaleRand", out float scaleRand)
@@ -7848,6 +7879,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
             && active.TimeSeconds > previousTime + TimeEpsilon
                 ? (float)(active.TimeSeconds - previousTime)
                 : 0f;
+        active.Document.Pages?.SetPlaybackAdvancing(replayFrameDeltaSeconds > 0f);
         if (resetTimedEvents)
         {
             ClearReplayParticles();
@@ -7936,9 +7968,9 @@ internal sealed partial class DirectorReplayManager : IDisposable
                         }
                     }
                 }
-                bool trackVisible = DirectorReplayMath.IsActorVisible(
-                    binding.Track,
-                    active.TimeSeconds);
+                bool trackVisible = dedicatedActorScheduling && binding.ScheduledPositionFrame == animationFrame
+                    ? binding.ScheduledTrackVisible
+                    : DirectorReplayMath.IsActorVisible(binding.Track, active.TimeSeconds);
                 bool visualAllowed = trackVisible
                     && IsEntityAllowedByVisuals(binding.Track, binding.Entity);
                 if (!trackVisible)
@@ -8330,10 +8362,12 @@ internal sealed partial class DirectorReplayManager : IDisposable
             {
                 long pages = active.Document.Pages?.PagesRead ?? 0;
                 long opens = active.Document.Pages?.PayloadFileOpens ?? 0;
-                capi.Logger.Debug("VS Director replay update: avg {0:0.00}ms, peak {1:0.00}ms, events/audio {2:0.00}ms, actors {3}, sounds {4}, voice streams {5}, decoded pages {6}, page-file opens {7}.",
+                capi.Logger.Debug("VS Director replay update: avg {0:0.00}ms, peak {1:0.00}ms, events/audio {2:0.00}ms, actors {3}, sounds {4}, voice streams {5}, decoded pages {6}, page-file opens {7}, cache {8:0.0}/{9:0.0} MiB, suppressed world loops {10} total.",
                     active.ProfileTotalMs / active.ProfileFrames, active.ProfilePeakMs, active.ProfileEventsMs / active.ProfileFrames,
                     active.Bindings.Count, active.ReplaySounds.Count, active.VoiceStream?.ActiveSources ?? 0,
-                    pages - active.ProfilePages, opens - active.ProfileFileOpens);
+                    pages - active.ProfilePages, opens - active.ProfileFileOpens,
+                    (active.Document.Pages?.ResidentBytes ?? 0) / 1048576d,
+                    (active.Document.Pages?.CacheLimit ?? 0) / 1048576d, active.WorldLoops.Suppressed);
                 active.ProfileStarted = Stopwatch.GetTimestamp();
                 active.ProfilePages = pages;
                 active.ProfileFileOpens = opens;
@@ -8433,6 +8467,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
                 ResetDedicatedReplayAnimationWarmup(binding);
             }
             bool trackVisible = DirectorReplayMath.IsActorVisible(binding.Track, active.TimeSeconds);
+            binding.ScheduledTrackVisible = trackVisible;
             bool inCurrentView = false;
             double distanceSquared = double.PositiveInfinity;
             if (trackVisible)
@@ -8482,13 +8517,15 @@ internal sealed partial class DirectorReplayManager : IDisposable
             binding.DedicatedAnimationViewEligible = trackVisible
                 && (inCurrentView || requiresFullActorSampling);
 
-            DirectorReplayActorState? scheduledState = !binding.FullStateRestorePending ? binding.LastAppliedState : trackVisible
-                ? DirectorReplayMath.FindActorState(binding.Track, active.TimeSeconds)
-                : null;
+            // Do not decompress native checkpoints for culled actors. If a
+            // tracking decorator later needs their pose the main pass resolves
+            // the state on demand. A seek must discard the old checkpoint.
+            bool readState = binding.DedicatedAnimationViewEligible
+                && (binding.FullStateRestorePending || resetAnimations);
+            var scheduledState = readState ? DirectorReplayMath.FindActorState(binding.Track, active.TimeSeconds) : null;
             binding.ScheduledState = scheduledState;
-            binding.ScheduledStateFrame = frame;
+            binding.ScheduledStateFrame = readState ? frame : -1L;
             bool stateRestorePending = scheduledState is not null
-                && binding.FullStateRestorePending
                 && !ReferenceEquals(scheduledState, binding.LastAppliedState)
                 && CanRestoreFullEntityState(binding);
 
@@ -8645,7 +8682,8 @@ internal sealed partial class DirectorReplayManager : IDisposable
 
     private bool IsReplayControlledEntity(Playback active, Entity entity)
         => replayGhostIds.Contains(entity.EntityId)
-            || active.Bindings.Any(binding => ReferenceEquals(binding.Entity, entity));
+            || (active.BindingsByEntityId.TryGetValue(entity.EntityId, out var binding)
+                && ReferenceEquals(binding.Entity, entity));
 
     private void RestoreSuppressedLiveEntities()
     {
@@ -8829,6 +8867,18 @@ internal sealed partial class DirectorReplayManager : IDisposable
     {
         Type type = renderer.GetType();
         long elapsedMilliseconds = Math.Max(0L, sample.ItemRenderElapsedMilliseconds);
+        if (ReplayItemFields.For(renderer) is { } fields)
+        {
+            fields.TouchGround(renderer) = elapsedMilliseconds - Math.Max(0L, sample.ItemTouchGroundAgeMilliseconds);
+            fields.Scale(renderer) = sample.ItemScaleRandom;
+            fields.Yaw(renderer) = sample.ItemYawRandom;
+            fields.X(renderer) = sample.ItemRenderXAngle;
+            fields.Y(renderer) = sample.ItemRenderYAngle;
+            fields.Z(renderer) = sample.ItemRenderZAngle;
+            fields.Accum(renderer) = sample.ItemRenderAccumulator;
+            (fields.Position(renderer) ??= new Vec3d()).Set(entity.Pos.X, entity.Pos.Y, entity.Pos.Z);
+            return;
+        }
         SetRendererField(
             type,
             renderer,
@@ -8846,8 +8896,16 @@ internal sealed partial class DirectorReplayManager : IDisposable
     private bool TryGetEntityRenderer(long entityId, out object? renderer)
     {
         renderer = null;
-        if (EntityRenderersField?.GetValue(game) is IDictionary renderers
-            && renderers[entityId] is object registered)
+        object? table = EntityRenderersField?.GetValue(game);
+        if (table is Dictionary<long, EntityRenderer> typed)
+        {
+            if (typed.TryGetValue(entityId, out var found))
+            {
+                renderer = found;
+                return true;
+            }
+        }
+        else if (table is IDictionary renderers && renderers[entityId] is object registered)
         {
             renderer = registered;
             return true;
@@ -8861,6 +8919,31 @@ internal sealed partial class DirectorReplayManager : IDisposable
         }
 
         return false;
+    }
+
+    // Resolve the native layout once. Preserve reflection for other mods'
+    // renderers and for game versions with a different field layout.
+    private sealed class ReplayItemFields
+    {
+        private static readonly Type Native = typeof(Vintagestory.GameContent.EntityItemRenderer);
+        private static readonly ReplayItemFields? Instance = Create();
+        internal static ReplayItemFields? For(object renderer) => renderer.GetType() == Native ? Instance : null;
+
+        private static ReplayItemFields? Create()
+        {
+            try { return new ReplayItemFields(); }
+            catch (Exception) { return null; }
+        }
+
+        private static HarmonyLib.AccessTools.FieldRef<object, T> Field<T>(string name)
+            => HarmonyLib.AccessTools.FieldRefAccess<object, T>(FindRendererField(Native, name)
+                ?? throw new MissingFieldException(Native.FullName, name));
+
+        internal readonly HarmonyLib.AccessTools.FieldRef<object, long> TouchGround = Field<long>("touchGroundMS");
+        internal readonly HarmonyLib.AccessTools.FieldRef<object, float> Scale = Field<float>("scaleRand"),
+            Yaw = Field<float>("yRotRand"), X = Field<float>("xangle"), Y = Field<float>("yangle"),
+            Z = Field<float>("zangle"), Accum = Field<float>("accum");
+        internal readonly HarmonyLib.AccessTools.FieldRef<object, Vec3d> Position = Field<Vec3d>("lerpedPos");
     }
 
     private static bool TryGetRendererField<T>(
@@ -9181,7 +9264,11 @@ internal sealed partial class DirectorReplayManager : IDisposable
             sound,
             capi.World.Player?.PlayerUID,
             out bool actorAnchored);
-        ILoadedSound? loadedSound = capi.World.LoadSound(parameters);
+        ILoadedSound? loadedSound;
+        var previousLoad = active.WorldLoops.TimelineLoad;
+        active.WorldLoops.TimelineLoad = parameters;
+        try { loadedSound = capi.World.LoadSound(parameters); }
+        finally { active.WorldLoops.TimelineLoad = previousLoad; }
         if (loadedSound is null)
         {
             return;
@@ -10228,16 +10315,15 @@ internal sealed partial class DirectorReplayManager : IDisposable
     {
         HashSet<string> desiredExplicitKeys = binding.DesiredExplicitAnimationKeys;
         desiredExplicitKeys.Clear();
+        var explicitStates = binding.DesiredAnimationStates;
+        explicitStates.Clear();
         foreach (DirectorReplayAnimationSample state in sample.AnimationStates)
         {
-            if (IsControlDrivenAnimation(player, state))
-            {
-                continue;
-            }
-
-            desiredExplicitKeys.Add(
-                FindActiveAnimationKey(animationManager, state)
-                ?? AnimationManagerKey(player, state));
+            var metadata = FindAnimationMetadata(player, state);
+            if (metadata?.TriggeredBy is not null) continue;
+            explicitStates.Add(state);
+            desiredExplicitKeys.Add(FindActiveAnimationKey(animationManager, state)
+                ?? (string.IsNullOrWhiteSpace(metadata?.Animation) ? AnimationStateKey(state) : metadata.Animation.Trim()));
         }
 
         List<string> keysToStop = binding.AnimationKeysToStop;
@@ -10267,20 +10353,23 @@ internal sealed partial class DirectorReplayManager : IDisposable
             foreach (RunningAnimation running in runningAnimations)
             {
                 if ((!running.Active && !running.Running) || running.meta?.TriggeredBy is not null) continue;
-                bool recorded = sample.AnimationStates.Any(state => !IsControlDrivenAnimation(player, state)
-                    && (string.Equals(AnimationStateKey(state), running.Animation?.Code, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(AnimationStateKey(state), running.meta?.Animation, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(state.Code, running.meta?.Code, StringComparison.OrdinalIgnoreCase)));
+                bool recorded = false;
+                foreach (var state in explicitStates)
+                {
+                    string key = AnimationStateKey(state);
+                    if (string.Equals(key, running.Animation?.Code, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(key, running.meta?.Animation, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(state.Code, running.meta?.Code, StringComparison.OrdinalIgnoreCase))
+                    {
+                        recorded = true;
+                        break;
+                    }
+                }
                 if (!recorded) running.Stop();
             }
 
-        foreach (DirectorReplayAnimationSample state in sample.AnimationStates)
+        foreach (DirectorReplayAnimationSample state in explicitStates)
         {
-            if (IsControlDrivenAnimation(player, state))
-            {
-                continue;
-            }
-
             string? expectedKey = FindActiveAnimationKey(animationManager, state);
             if (expectedKey is not null)
             {
@@ -10428,9 +10517,6 @@ internal sealed partial class DirectorReplayManager : IDisposable
         }
     }
 
-    private static bool IsControlDrivenAnimation(Entity entity, DirectorReplayAnimationSample state)
-        => FindAnimationMetadata(entity, state)?.TriggeredBy is not null;
-
     private static bool ShouldApplyRecordedAnimationRenderMetadata(Entity entity)
         => entity is not EntityPlayer;
 
@@ -10567,50 +10653,35 @@ internal sealed partial class DirectorReplayManager : IDisposable
         string code = state.Code?.Trim() ?? string.Empty;
         string stateKey = AnimationStateKey(state);
         AnimationMetaData[]? animations = entity.Properties?.Client?.Animations;
-        AnimationMetaData? exact = animations?.FirstOrDefault(metadata =>
-            metadata is not null
-            && string.Equals(metadata.Animation, stateKey, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(metadata.Code, code, StringComparison.OrdinalIgnoreCase));
-        if (exact is not null)
+        AnimationMetaData? byAnimation = null, byCode = null;
+        if (animations is not null)
         {
-            return exact;
+            foreach (var metadata in animations)
+            {
+                if (metadata is null) continue;
+                bool sameCode = string.Equals(metadata.Code, code, StringComparison.OrdinalIgnoreCase);
+                if (string.Equals(metadata.Animation, stateKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (sameCode) return metadata;
+                    byAnimation ??= metadata;
+                }
+                if (sameCode) byCode ??= metadata;
+            }
         }
-
         if (code.Length > 0
-            && entity.Properties?.Client?.AnimationsByMetaCode?.TryGetValue(code, out AnimationMetaData? byCode) == true
-            && (stateKey.Length == 0
-                || string.Equals(byCode.Animation, stateKey, StringComparison.OrdinalIgnoreCase)))
+            && entity.Properties?.Client?.AnimationsByMetaCode?.TryGetValue(code, out var indexed) == true)
         {
-            return byCode;
+            if (stateKey.Length == 0 || string.Equals(indexed.Animation, stateKey, StringComparison.OrdinalIgnoreCase))
+                return indexed;
+            return byAnimation ?? indexed;
         }
-
-        AnimationMetaData? byAnimation = animations?.FirstOrDefault(metadata =>
-            metadata is not null
-            && string.Equals(metadata.Animation, stateKey, StringComparison.OrdinalIgnoreCase));
-        if (byAnimation is not null)
-        {
-            return byAnimation;
-        }
-
-        return code.Length > 0
-            && entity.Properties?.Client?.AnimationsByMetaCode?.TryGetValue(code, out byCode) == true
-                ? byCode
-                : animations?.FirstOrDefault(metadata => metadata is not null
-                    && string.Equals(metadata.Code, code, StringComparison.OrdinalIgnoreCase));
+        return byAnimation ?? byCode;
     }
 
     private static string AnimationStateKey(DirectorReplayAnimationSample state)
         => string.IsNullOrWhiteSpace(state.StateCode)
             ? state.Code?.Trim() ?? string.Empty
             : state.StateCode.Trim();
-
-    private static string AnimationManagerKey(Entity entity, DirectorReplayAnimationSample state)
-    {
-        AnimationMetaData? metadata = FindAnimationMetadata(entity, state);
-        return string.IsNullOrWhiteSpace(metadata?.Animation)
-            ? AnimationStateKey(state)
-            : metadata.Animation.Trim();
-    }
 
     private static string? FindActiveAnimationKey(
         IAnimationManager manager,
@@ -10867,8 +10938,9 @@ internal sealed partial class DirectorReplayManager : IDisposable
                 dt);
             manager.HeadController?.OnFrame(dt);
             bool needsRegistration = false;
-            foreach (DirectorReplayAnimationSample state in states)
+            for (int i = 0; i < states.Count; i++)
             {
+                var state = states[i];
                 string? stateCode = FindActiveAnimationKey(manager, state);
                 RunningAnimation? running = stateCode is null
                     ? null
@@ -10888,8 +10960,9 @@ internal sealed partial class DirectorReplayManager : IDisposable
             }
         }
 
-        foreach (DirectorReplayAnimationSample state in states)
+        for (int i = 0; i < states.Count; i++)
         {
+            var state = states[i];
             string? stateCode = FindActiveAnimationKey(manager, state);
             if (stateCode is null)
             {
@@ -10958,8 +11031,9 @@ internal sealed partial class DirectorReplayManager : IDisposable
                 manager.ActiveAnimationsByAnimCode,
                 poseDeltaSeconds);
 
-            foreach (DirectorReplayAnimationSample state in states)
+            for (int i = 0; i < states.Count; i++)
             {
+                var state = states[i];
                 string? stateCode = FindActiveAnimationKey(manager, state);
                 if (stateCode is null)
                 {
@@ -11213,6 +11287,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
             var document = await LoadReplayWithServerCompanionAsync(loading.Info.Path,
                 new ReplayLoadProgress(loading), token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
+            document.Pages?.ConfigurePlaybackCache();
             if (!loading.ProjectOwned) activeStore?.ApplyTimelineEdits(loading.Info.Path, document);
             var route = DirectorReplayPreloadPlanner.Build(document, playerUid,
                 DirectorReplayPlaybackPolicy.ShouldRebuildWorld(document, loading.QuickMode, snapshot),
@@ -11797,6 +11872,8 @@ internal sealed partial class DirectorReplayManager : IDisposable
         public IReadOnlyList<DirectorReplayVoiceFrame>? VoicePlaybackFrames { get; set; }
         public bool VoiceFailureReported { get; set; }
 
+        public DirectorReplayWorldLoop.Session WorldLoops { get; } = new();
+
         public HashSet<ILoadedSound> ReplayWorldOwnedSounds { get; } =
             new(ReferenceEqualityComparer.Instance);
 
@@ -12073,6 +12150,8 @@ internal sealed partial class DirectorReplayManager : IDisposable
         public long ScheduledPositionFrame { get; set; } = -1L;
 
         public bool HasScheduledPosition { get; set; }
+
+        public bool ScheduledTrackVisible { get; set; }
 
         public EntityPos ScheduledEntityPosition { get; }
 

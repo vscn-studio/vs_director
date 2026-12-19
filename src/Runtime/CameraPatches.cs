@@ -251,9 +251,16 @@ internal static class DirectorFrustumOriginPatch
 [HarmonyPatch(typeof(SystemPlayerControl), nameof(SystemPlayerControl.OnGameTick))]
 internal static class PlayerControlTickPatch
 {
+    private static readonly Action<SystemPlayerControl, EntityControls, EntityControls> SendControls =
+        AccessTools.Method(typeof(SystemPlayerControl), "SendServerPackets", [typeof(EntityControls), typeof(EntityControls)])
+            .CreateDelegate<Action<SystemPlayerControl, EntityControls, EntityControls>>();
+
     [HarmonyPrefix]
     [HarmonyPriority(Priority.First)]
     private static void Prefix(
+        SystemPlayerControl __instance,
+        EntityControls ___prevControls,
+        ref bool ___nowFloorSitting,
         int ___forwardKey,
         int ___backwardKey,
         int ___leftKey,
@@ -266,6 +273,18 @@ internal static class PlayerControlTickPatch
         int ___shiftKey)
     {
         DirectorCameraController? controller = DirectorCameraRuntime.Controller;
+        if (controller?.IsFreeCamera == true)
+        {
+            ___nowFloorSitting = false;
+            if (controller.TakeBedControlsForWakeUp() is { } bed)
+            {
+                // Use the bed's normal dismount action. The following vanilla tick
+                // sends the release from the player's own controls, even in multiplayer.
+                bed.Sneak = true;
+                try { SendControls(__instance, ___prevControls, bed); }
+                finally { bed.Sneak = false; }
+            }
+        }
         if (controller?.ShouldLockPlayerInput == true)
         {
             controller.PreparePlayerControlTick(

@@ -102,6 +102,8 @@ public sealed partial class VSDirectorModSystem : ModSystem
     private DirectorOffscreenFfmpegSink? liveOffscreenFileSink;
     private CancellationTokenSource? liveOffscreenCancellation;
     private Task? liveOffscreenFileOperation;
+    private TaskCompletionSource<bool>? liveOffscreenStartRequest;
+    internal string LiveOffscreenSourceValue { get; private set; } = string.Empty;
     private LiveOffscreenRecordingState liveOffscreenState;
     private DirectorLiveOffscreenBackend liveOffscreenActiveBackend;
     private long liveOffscreenOperationId;
@@ -1323,11 +1325,16 @@ public sealed partial class VSDirectorModSystem : ModSystem
             && !IsReplayLoading
             && !IsReplayExporting;
 
-    internal bool CanStopLiveOffscreen => liveOffscreenState is
-        LiveOffscreenRecordingState.LoadingTarget
-        or LiveOffscreenRecordingState.Starting
-        or LiveOffscreenRecordingState.Recording
-        or LiveOffscreenRecordingState.Stopping;
+    internal bool IsLiveOffscreenPrepared => liveOffscreenState == LiveOffscreenRecordingState.Prepared;
+
+    internal string OffscreenActionLabel => liveOffscreenState switch
+    {
+        LiveOffscreenRecordingState.Idle when config.LiveOffscreenBackend == DirectorLiveOffscreenBackend.Obs
+            => "escape-offscreen-render",
+        LiveOffscreenRecordingState.Idle or LiveOffscreenRecordingState.Prepared => "escape-start-offscreen-recording",
+        LiveOffscreenRecordingState.Recording or LiveOffscreenRecordingState.Stopping => "escape-stop-offscreen-recording",
+        _ => "escape-cancel-offscreen"
+    };
 
     internal string LiveOffscreenStatusText()
     {
@@ -5176,7 +5183,8 @@ public sealed partial class VSDirectorModSystem : ModSystem
                 evaluator,
                 () => capi?.World?.Player?.Entity?.Pos?.XYZFloat,
                 config.OffscreenCaptureDirectorAudio,
-                config.OffscreenCaptureVoiceModAudio);
+                config.OffscreenCaptureVoiceModAudio,
+                source.Type == DirectorRecordingSourceType.Program);
             if (!session.Start(out string audioError))
             {
                 throw new InvalidOperationException(audioError);
@@ -5197,7 +5205,7 @@ public sealed partial class VSDirectorModSystem : ModSystem
         liveOffscreenSession = session;
         liveOffscreenSourceName = sourceName;
         liveOffscreenActiveBackend = DirectorLiveOffscreenBackend.Obs;
-        liveOffscreenState = LiveOffscreenRecordingState.Starting;
+        liveOffscreenState = LiveOffscreenRecordingState.Preparing;
         liveOffscreenStatus = Lang.Get("vsdirector:live-offscreen-connecting", sourceName);
         liveOffscreenOutputPath = string.Empty;
         liveOffscreenCancellation?.Dispose();
@@ -5302,6 +5310,7 @@ public sealed partial class VSDirectorModSystem : ModSystem
                 sink,
                 config.OffscreenCaptureVoiceModAudio,
                 liveOffscreenVoiceWavePath);
+            sink.PrepareLiveVideo();
         }
         catch (Exception exception)
         {
@@ -5450,7 +5459,9 @@ public sealed partial class VSDirectorModSystem : ModSystem
             return false;
         }
 
-        return TryStartLiveOffscreenRecording(resolvedSource, out message);
+        if (!TryStartLiveOffscreenRecording(resolvedSource, out message)) return false;
+        LiveOffscreenSourceValue = resolvedSource;
+        return true;
     }
 
     internal bool TryStopLiveOffscreenRecording(out string message)
@@ -5482,7 +5493,8 @@ public sealed partial class VSDirectorModSystem : ModSystem
         }
 
         long operationId = liveOffscreenOperationId;
-        if (liveOffscreenState == LiveOffscreenRecordingState.Starting)
+        if (liveOffscreenState is LiveOffscreenRecordingState.Preparing
+            or LiveOffscreenRecordingState.Prepared or LiveOffscreenRecordingState.Starting)
         {
             ++liveOffscreenOperationId;
             liveOffscreenCancellation?.Cancel();
@@ -5670,7 +5682,8 @@ public sealed partial class VSDirectorModSystem : ModSystem
                 cancellationToken).ConfigureAwait(false);
 
             long deadline = Environment.TickCount64 + 6000L;
-            while (!session.ConsumerConnected && Environment.TickCount64 < deadline)
+            while ((!session.ConsumerConnected || session.PublishedVideoFrames == 0)
+                && Environment.TickCount64 < deadline)
             {
                 if (session.AudioFailure.Length > 0)
                 {
@@ -5678,17 +5691,31 @@ public sealed partial class VSDirectorModSystem : ModSystem
                 }
                 await Task.Delay(100, cancellationToken).ConfigureAwait(false);
             }
-            if (!session.ConsumerConnected)
+            if (!session.ConsumerConnected || session.PublishedVideoFrames == 0)
             {
                 throw new InvalidOperationException(
                     Lang.Get("vsdirector:live-offscreen-obs-source-inactive", inputName));
             }
 
+            // Keep one owner of the socket through preview, cancellation and StartRecord.
+            var request = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            EnqueueClientTask(
+                () => CompleteLiveOffscreenPreparation(operationId, session, request),
+                "vsdirector-live-offscreen-prepared");
+            await request.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!session.ConsumerConnected)
+                throw new InvalidOperationException(Lang.Get("vsdirector:live-offscreen-obs-source-inactive", inputName));
+
             if (config.OffscreenMuteOtherObsAudio)
             {
                 await obs.SuspendOtherAudioInputsAsync(inputName, cancellationToken).ConfigureAwait(false);
             }
-            await obs.StartRecordingAsync(cancellationToken).ConfigureAwait(false);
+            // Once sent, wait for OBS to acknowledge StartRecord even if the user
+            // cancels. Only a confirmed recording belongs to this session to stop.
+            cancellationToken.ThrowIfCancellationRequested();
+            using var startTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await obs.StartRecordingAsync(startTimeout.Token).ConfigureAwait(false);
             recordingStarted = true;
             cancellationToken.ThrowIfCancellationRequested();
             DirectorObsWebSocketClient activeObs = obs;
@@ -5729,6 +5756,40 @@ public sealed partial class VSDirectorModSystem : ModSystem
                     "vsdirector-live-offscreen-start-failed");
             }
         }
+    }
+
+    private void CompleteLiveOffscreenPreparation(
+        long operationId,
+        DirectorLiveOffscreenSession session,
+        TaskCompletionSource<bool> request)
+    {
+        if (operationId != liveOffscreenOperationId
+            || !ReferenceEquals(session, liveOffscreenSession)
+            || liveOffscreenState != LiveOffscreenRecordingState.Preparing)
+        {
+            request.TrySetCanceled();
+            return;
+        }
+
+        liveOffscreenStartRequest = request;
+        liveOffscreenState = LiveOffscreenRecordingState.Prepared;
+        liveOffscreenStatus = Lang.Get("vsdirector:live-offscreen-prepared", liveOffscreenSourceName);
+        Show(liveOffscreenStatus);
+    }
+
+    internal void StartPreparedLiveOffscreenRecording()
+    {
+        if (!IsLiveOffscreenPrepared || liveOffscreenStartRequest is not { } request) return;
+        if (!HasPermission(liveOffscreenUsesSavedSource
+                ? DirectorPermission.OffscreenSavedSources : DirectorPermission.OffscreenCurrentView))
+        {
+            TryStopLiveOffscreenRecording(out _);
+            return;
+        }
+        liveOffscreenState = LiveOffscreenRecordingState.Starting;
+        liveOffscreenStartRequest = null;
+        liveOffscreenStatus = Lang.Get("vsdirector:live-offscreen-starting", liveOffscreenSourceName);
+        request.TrySetResult(true);
     }
 
     private void CompleteLiveOffscreenStart(
@@ -5784,7 +5845,7 @@ public sealed partial class VSDirectorModSystem : ModSystem
     private void FailLiveOffscreenStart(long operationId, string error)
     {
         if (operationId != liveOffscreenOperationId
-            || liveOffscreenState != LiveOffscreenRecordingState.Starting)
+            || liveOffscreenState is not (LiveOffscreenRecordingState.Preparing or LiveOffscreenRecordingState.Starting))
         {
             return;
         }
@@ -5849,6 +5910,8 @@ public sealed partial class VSDirectorModSystem : ModSystem
         liveOffscreenCancellation?.Cancel();
         liveOffscreenCancellation?.Dispose();
         liveOffscreenCancellation = null;
+        liveOffscreenStartRequest = null;
+        LiveOffscreenSourceValue = string.Empty;
         liveOffscreenObs?.Dispose();
         liveOffscreenObs = null;
         try
@@ -5980,16 +6043,17 @@ public sealed partial class VSDirectorModSystem : ModSystem
         switch (source.Type)
         {
             case DirectorRecordingSourceType.Program:
-                if (controller is null
-                    || !controller.TryCaptureCurrentView(
-                        Lang.Get("vsdirector:escape-offscreen-current-view"),
-                        out CameraPreset currentView))
+                if (controller?.CaptureOffscreenView() is not DirectorOffscreenCameraPose currentPose)
                 {
                     return false;
                 }
                 sourceName = Lang.Get("vsdirector:escape-offscreen-current-view");
-                DirectorOffscreenCameraPose currentPose = OffscreenPose(currentView);
-                evaluator = _ => currentPose;
+                evaluator = _ =>
+                {
+                    if (liveOffscreenState is LiveOffscreenRecordingState.Preparing or LiveOffscreenRecordingState.Prepared)
+                        currentPose = controller?.CaptureOffscreenView() ?? currentPose;
+                    return currentPose;
+                };
                 return true;
 
             case DirectorRecordingSourceType.StaticCamera:
@@ -14242,7 +14306,8 @@ public sealed partial class VSDirectorModSystem : ModSystem
 
     private void MonitorLiveOffscreenRecording()
     {
-        if (liveOffscreenState != LiveOffscreenRecordingState.Recording
+        if (liveOffscreenState is not (LiveOffscreenRecordingState.Preparing
+                or LiveOffscreenRecordingState.Prepared or LiveOffscreenRecordingState.Recording)
             || liveOffscreenSession is not DirectorLiveOffscreenSession session)
         {
             return;
@@ -15619,6 +15684,8 @@ public sealed partial class VSDirectorModSystem : ModSystem
     {
         Idle,
         LoadingTarget,
+        Preparing,
+        Prepared,
         Starting,
         Recording,
         Stopping

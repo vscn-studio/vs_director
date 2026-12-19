@@ -20,7 +20,45 @@ public sealed partial class DirectorReplayPages
     // Bound the ordinary page working set without splitting an individual state.
     private const int StatePagePayloadLimit = ReplayCheckpointPage.PayloadLimit;
     private const uint Magic = 0x50445356;
-    private const long CacheLimit = 16 * 1024 * 1024;
+    private const long DefaultCacheBytes = 16 * 1024 * 1024;
+    internal long CacheLimit { get; private set; } = DefaultCacheBytes;
+
+    // A playback frame visits many tracks in sequence. If even one sweep exceeds
+    // the LRU budget, every frame can evict the next track before sampling it.
+    // Allow room for the current and adjacent pages, plus shared world/event data.
+    // This changes the eviction threshold only. Opening a replay reads no payloads.
+    internal void ConfigurePlaybackCache()
+    {
+        const long maximum = 224L * 1024 * 1024;
+        long ceiling = Math.Clamp(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / 32, DefaultCacheBytes, maximum);
+        var sizes = new Dictionary<(int Track, string Stream), (long First, long Second, long Third)>();
+        long budget = DefaultCacheBytes;
+        foreach (Page entry in header.Entries.Values)
+        {
+            if (entry.StreamType is not ("actor-details" or "actor-position" or "actor-checkpoints")) continue;
+            long bytes = CacheCost(entry);
+            if (bytes > ceiling) continue;
+            var key = (entry.TrackId, entry.StreamType);
+            var pair = sizes.GetValueOrDefault(key);
+            // Keep the preceding pose page too, so short backwards seeks can reuse it.
+            bool poses = entry.StreamType is "actor-details" or "actor-position";
+            long displaced = poses ? pair.Third : pair.Second;
+            if (bytes <= displaced) continue;
+            budget += bytes - displaced;
+            if (budget >= ceiling) break;
+            sizes[key] = bytes >= pair.First ? (bytes, pair.First, pair.Second)
+                : bytes >= pair.Second ? (pair.First, bytes, pair.Second)
+                : (pair.First, pair.Second, bytes);
+        }
+        lock (gate)
+        {
+            CacheLimit = Math.Min(budget, ceiling);
+            playbackCache = true;
+        }
+    }
+
+    private static long CacheCost(Page entry)
+        => entry.DecodedBytes > long.MaxValue / 3 ? long.MaxValue : Math.Max(1, entry.DecodedBytes * 3);
     private readonly string path;
     private readonly Header header;
     private readonly Dictionary<string, (object Value, long Bytes, LinkedListNode<string> Node)> cache = new();
@@ -321,7 +359,12 @@ public sealed partial class DirectorReplayPages
             int local = Local(index, page);
             T[] values = GetPage<T>(names[page]);
             if (PrefetchEnabled && local >= times[page].Length / 2 && page + 1 < names.Length)
-                Prefetch<T>(names[page + 1]);
+            {
+                if (playbackCache && typeof(T) == typeof(DirectorReplayActorSample))
+                    PrefetchPose(names[page + 1]);
+                else if (!playbackCache || advancing || typeof(T) != typeof(DirectorReplayActorPosition))
+                    Prefetch<T>(names[page + 1]);
+            }
             return values[local];
         }, Search, TimeAt);
     }
@@ -340,6 +383,62 @@ public sealed partial class DirectorReplayPages
     }
 
     private readonly HashSet<string> prefetching = new();
+    private readonly Queue<string> poseQueue = new();
+    private readonly HashSet<string> pendingPoses = new();
+    private int poseWorkers;
+    private bool playbackCache;
+    private bool advancing;
+
+    internal void SetPlaybackAdvancing(bool value)
+    {
+        if (advancing == value) return;
+        lock (gate)
+        {
+            advancing = value;
+            if (!value)
+                while (poseQueue.TryDequeue(out var name)) pendingPoses.Remove(name);
+        }
+    }
+
+    // Hundreds of tracks can cross a segment boundary on the same frame.
+    // Drain their look-ahead on two workers, sharing a handle within each batch.
+    private void PrefetchPose(string name)
+    {
+        lock (gate)
+        {
+            if (!advancing || pendingPoses.Count >= 512 || cache.ContainsKey(name)
+                || CacheCost(header.Entries[name]) > CacheLimit || !pendingPoses.Add(name)) return;
+            poseQueue.Enqueue(name);
+            if (poseWorkers >= 2) return;
+            poseWorkers++;
+        }
+        _ = Task.Run(DrainPoseQueue);
+    }
+
+    private void DrainPoseQueue()
+    {
+        using var batch = new ReadBatch(this);
+        while (true)
+        {
+            string? name;
+            lock (gate)
+            {
+                if (!poseQueue.TryDequeue(out name))
+                {
+                    poseWorkers--;
+                    return;
+                }
+            }
+            try { _ = GetPage<DirectorReplayActorSample>(name); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException
+                or InvalidDataException or NotSupportedException)
+            {
+                // A foreground read will surface the error if this page is needed.
+            }
+            finally { lock (gate) pendingPoses.Remove(name); }
+        }
+    }
+
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<object>> loading = new();
 
     // The lazy lists can be traversed by a frame, an export and background
@@ -413,7 +512,7 @@ public sealed partial class DirectorReplayPages
         lock (gate)
         {
             if (prefetching.Count >= 4 || cache.ContainsKey(entryName) || prefetching.Contains(entryName)
-                || !header.Entries.TryGetValue(entryName, out var entry) || entry.DecodedBytes * 3 > CacheLimit) return;
+                || !header.Entries.TryGetValue(entryName, out var entry) || CacheCost(entry) > CacheLimit) return;
             prefetching.Add(entryName);
         }
         QueuePrefetch<T>(entryName);
@@ -450,6 +549,9 @@ public sealed partial class DirectorReplayPages
 
     private object DecodePage<T>(string entryName)
     {
+        // A worker may have finished between the lookup and Lazy registration.
+        lock (gate)
+            if (cache.TryGetValue(entryName, out var found)) return found.Value;
         if (!header.Entries.TryGetValue(entryName, out var entry)) throw new InvalidDataException("Replay page missing: " + entryName);
         using var standalone = ReferenceEquals(currentReader.Owner, this) ? null : OpenPageFile();
         FileStream file = standalone ?? (currentReader.File ??= OpenPageFile());
@@ -510,17 +612,16 @@ public sealed partial class DirectorReplayPages
             PagesRead++;
             CompressedBytesRead += entry.Bytes;
             if (cache.TryGetValue(entryName, out var existing)) return existing.Value;
-            long bytes = Math.Max(1, entry.DecodedBytes * 3);
+            long bytes = CacheCost(entry);
+            if (bytes > CacheLimit) return values;
             while (ResidentBytes + bytes > CacheLimit && lru.Last is { } last)
             {
                 ResidentBytes -= cache[last.Value].Bytes;
                 cache.Remove(last.Value); lru.RemoveLast();
             }
-            if (bytes <= CacheLimit)
-            {
-                var node = lru.AddFirst(entryName);
-                cache.Add(entryName, (values, bytes, node)); ResidentBytes += bytes;
-            }
+            var node = lru.AddFirst(entryName);
+            cache.Add(entryName, (values, bytes, node));
+            ResidentBytes += bytes;
         }
         return values;
     }

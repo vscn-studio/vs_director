@@ -7627,6 +7627,8 @@ try
         new[] { typeof(BlockEntity), typeof(ITreeAttribute) },
         modifiers: null)
         ?? throw new InvalidOperationException("Replay mechanical-power restore method was not found.");
+    MethodInfo writeReplayBlockEntity = AccessTools.Method(replaySerialization, "WriteBlockEntity");
+    MethodInfo compareReplayBlockEntity = AccessTools.Method(replaySerialization, "MatchesBlockEntity");
     bool mechanicalStateAvailable = replayMechanicalPowerState.GetProperty(
         "IsAvailable",
         BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null) is true;
@@ -7675,7 +7677,9 @@ try
         || restoreReplayMechanicalPowerState.Invoke(
             null,
             new object[] { waterWheelOwner, new TreeAttribute() }) is not 0
-        || !CallsMethod(serializeReplayBlockEntity, captureReplayMechanicalPowerState)
+        || !CallsMethod(serializeReplayBlockEntity, writeReplayBlockEntity)
+        || !CallsMethod(compareReplayBlockEntity, writeReplayBlockEntity)
+        || !CallsMethod(writeReplayBlockEntity, captureReplayMechanicalPowerState)
         || !CallsMethod(applyReplayBlockEntityData, restoreReplayMechanicalPowerState))
     {
         throw new InvalidOperationException(

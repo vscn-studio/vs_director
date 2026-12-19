@@ -2,6 +2,7 @@ using HarmonyLib;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.Client.NoObf;
+using Vintagestory.GameContent;
 using System.Linq.Expressions;
 using Vintagestory.API.MathTools;
 using VSDirector.Compatibility;
@@ -97,6 +98,22 @@ internal static class DirectorOffscreenPlayerAnimationManagerPatch
         {
             __result = __instance.TpAnimManager;
         }
+    }
+}
+
+// Shared mounts use seat-to-seat offsets in the main view. Offscreen the
+// origin is the lens, even for the local rider and passengers on the same mount.
+[HarmonyPatch(typeof(EntityPlayerShapeRenderer), "GetOtherPlayerRenderOffset")]
+internal static class DirectorOffscreenSeatOffsetPatch
+{
+    [HarmonyPostfix]
+    private static void Postfix(EntityPlayerShapeRenderer __instance, Vec3f __result)
+    {
+        if (DirectorOffscreenRenderRuntime.CurrentView is not { RenderEntities: true } view
+            || __instance.entity is not EntityPlayer { MountedOn.SeatPosition: { } seat }) return;
+
+        double eyeY = view.Pose.Y + view.Pose.Dimension * 32768d;
+        __result.Set((float)(seat.X - view.Pose.X), (float)(seat.InternalY - eyeY), (float)(seat.Z - view.Pose.Z));
     }
 }
 

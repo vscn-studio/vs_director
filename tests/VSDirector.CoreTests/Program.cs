@@ -6,6 +6,8 @@ using VSDirector.Networking;
 using VSDirector.Recording;
 using VSDirector.Rendering;
 
+if (args is ["--benchmark-replay-pages", var pagePath]) return ReplayPageBenchmark.Run(pagePath);
+if (args is ["--benchmark-replay-actors", var path]) return ReplayActorBenchmark.Run(path);
 if (args is ["--measure-replay", var replay]) return ReplayStorageMeasurement.Measure(replay);
 if (args is ["--measure-legacy-json", var gzip]) return ReplayStorageMeasurement.Measure(gzip, eager: true);
 if (args is ["--benchmark-replay-copy", var source, var directory]) return ReplayStorageMeasurement.WriteCopy(source, directory);

@@ -19,6 +19,7 @@ internal static class ReplayPagingChecks
             CheckPrimaryV3(folder);
             CheckV3BoundaryDuplicates(folder);
             CheckReadBatch(folder);
+            CheckPlaybackCache(folder);
             CheckLegacyPrimaryV1(folder);
             CheckNativeStatePages(folder);
             string path = Path.Combine(folder, "long.vsdreplay.gz");
@@ -527,6 +528,45 @@ internal static class ReplayPagingChecks
             && BitConverter.DoubleToInt64Bits(a.X) == BitConverter.DoubleToInt64Bits(b.X)
             && BitConverter.DoubleToInt64Bits(a.Y) == BitConverter.DoubleToInt64Bits(b.Y)
             && BitConverter.DoubleToInt64Bits(a.Z) == BitConverter.DoubleToInt64Bits(b.Z);
+
+    private static void CheckPlaybackCache(string folder)
+    {
+        string path = Path.Combine(folder, "playback-cache.vsdreplay");
+        var document = new DirectorReplayDocument { UseV3Pages = true, DurationSeconds = 10 };
+        var item = new byte[4096];
+        for (int i = 0; i < 24; i++)
+        {
+            var actor = new DirectorReplayActorTrack { ActorKey = "cache-" + i, PlayerUid = i == 23 ? "preferred" : "" };
+            for (int j = 0; j < 128; j++)
+                actor.Samples.Add(new() { TimeSeconds = j / 30d, X = i, RightHandItem = item });
+            document.Actors.Add(actor);
+        }
+        DirectorReplayIO.Save(path, document);
+        var loaded = DirectorReplayPages.TryOpen(path)!;
+        var pages = loaded.Pages!;
+        Require(pages.CacheLimit == 16 * 1024 * 1024, "Non-playback reader reserved a playback budget.");
+        pages.ConfigurePlaybackCache();
+        Require(pages.PagesRead == 0 && pages.CacheLimit <= 224 * 1024 * 1024, "Playback cache eagerly decoded or exceeded its cap.");
+        using var batch = new DirectorReplayPages.ReadBatch(pages);
+        Require(DirectorReplayAnchorSelector.TrySelect(loaded, 0.1, "preferred", out var anchor)
+            && anchor.X == 23 && pages.PagesRead == 1, "Anchor lookup decoded poses or ignored the preferred actor.");
+        void Sweep(int index)
+        {
+            for (int i = 0; i < loaded.Actors.Count; i++)
+                Require(loaded.Actors[i].Samples[index].X == i, "Cached pose belongs to the wrong actor.");
+        }
+        Sweep(50);
+        long reads = pages.PagesRead;
+        Require(reads == 48, "Paused playback prefetched adjacent pose pages.");
+        Sweep(50);
+        if (GC.GetGCMemoryInfo().TotalAvailableMemoryBytes >= 2L * 1024 * 1024 * 1024)
+            Require(pages.PagesRead == reads, "A single frame evicted its own actor working set.");
+        pages.SetPlaybackAdvancing(true);
+        Sweep(51);
+        Sweep(65);
+        pages.SetPlaybackAdvancing(false);
+        Require(pages.ResidentBytes <= pages.CacheLimit, "Concurrent playback reads exceeded the cache limit.");
+    }
 
     private static void CheckReadBatch(string folder)
     {

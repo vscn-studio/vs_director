@@ -70,11 +70,29 @@ public static class DirectorReplayActorSchedulingPolicy
         IReadOnlyDictionary<string, string> transientActorTypes,
         int maximumActors,
         bool canUseTransientReserve)
-        => CanAllocateRecordingActor(
-            activeActorKeys.Count,
-            activeActorKeys.Count(transientActorTypes.ContainsKey),
-            maximumActors,
-            canUseTransientReserve);
+    {
+        int maximum = Math.Clamp(maximumActors, 1, 2048);
+        int total = activeActorKeys.Count;
+        if (total >= maximum) return false;
+        int stableLimit = maximum - ResolveTransientActorReserve(maximum);
+        if (canUseTransientReserve || total < stableLimit) return true;
+
+        // At the stable actor limit, the same excluded creatures may be
+        // considered on every tick. Stop as soon as the decision is known.
+        int needed = total - stableLimit + 1;
+        if (transientActorTypes.Count == 0) return false;
+        if (activeActorKeys is HashSet<string> keys && transientActorTypes is Dictionary<string, string> types
+            && keys.Comparer.Equals(types.Comparer) && types.Count < total)
+        {
+            if (types.Count < needed) return false;
+            foreach (string key in types.Keys)
+                if (keys.Contains(key) && --needed == 0) return true;
+            return false;
+        }
+        foreach (string key in activeActorKeys)
+            if (transientActorTypes.ContainsKey(key) && --needed == 0) return true;
+        return false;
+    }
 
     /// <summary>
     /// Stable actors stop before the reserved transient portion. Players,

@@ -1561,24 +1561,35 @@ public static class DirectorReplayMath
             return;
         }
 
-        bool canInterpolate = AnimationSetsMatch(left.AnimationStates, right.AnimationStates);
+        // Most adjacent poses have the same few layers. Remember their pairing
+        // so a successful match needs neither a second search nor a hash set.
+        int count = right.AnimationStates.Count;
+        Span<bool> matched = count <= 128 ? stackalloc bool[count] : new bool[count];
+        matched.Clear();
         int stateIndex = 0;
-        if (canInterpolate)
+        bool paired = left.AnimationStates.Count == count;
+        if (paired)
         {
-            foreach (DirectorReplayAnimationSample leftState in left.AnimationStates)
+            Span<int> pairs = count <= 128 ? stackalloc int[count] : new int[count];
+            for (int i = 0; i < count; i++)
             {
-                DirectorReplayAnimationSample rightState = FindAnimationState(
-                    right.AnimationStates,
-                    leftState)!;
-                DirectorReplayAnimationSample state = GetAnimationState(
-                    destination.AnimationStates,
-                    stateIndex++);
-                InterpolateAnimationState(leftState, rightState, amount, state);
+                int match = FindAnimationStateIndex(right.AnimationStates, left.AnimationStates[i], matched);
+                if (match < 0) { paired = false; break; }
+                pairs[i] = match;
+                matched[match] = true;
+            }
+            if (paired)
+            {
+                for (int i = 0; i < count; i++)
+                    InterpolateAnimationState(left.AnimationStates[i], right.AnimationStates[pairs[i]], amount,
+                        GetAnimationState(destination.AnimationStates, stateIndex++));
             }
         }
-        else
+        if (!paired)
         {
-            HashSet<int> matchedRight = new();
+            // Only exact identities survive a layer transition. Unmatched
+            // layers fade independently, in their original capture order.
+            matched.Clear();
             float fadeOut = (float)(1d - amount);
             float fadeIn = (float)amount;
             foreach (DirectorReplayAnimationSample leftState in left.AnimationStates)
@@ -1589,7 +1600,7 @@ public static class DirectorReplayMath
                     stateIndex++);
                 if (rightIndex >= 0)
                 {
-                    matchedRight.Add(rightIndex);
+                    matched[rightIndex] = true;
                     InterpolateAnimationState(
                         leftState,
                         right.AnimationStates[rightIndex],
@@ -1606,7 +1617,7 @@ public static class DirectorReplayMath
 
             for (int rightIndex = 0; rightIndex < right.AnimationStates.Count; rightIndex++)
             {
-                if (matchedRight.Contains(rightIndex))
+                if (matched[rightIndex])
                 {
                     continue;
                 }
@@ -1626,10 +1637,18 @@ public static class DirectorReplayMath
                 destination.AnimationStates.Count - stateIndex);
         }
         destination.Animations.Clear();
-        destination.Animations.AddRange(destination.AnimationStates
-            .Select(state => state.Code)
-            .Where(code => !string.IsNullOrWhiteSpace(code))
-            .Distinct(StringComparer.OrdinalIgnoreCase));
+        foreach (var layer in destination.AnimationStates)
+        {
+            if (string.IsNullOrWhiteSpace(layer.Code)) continue;
+            bool duplicate = false;
+            foreach (string code in destination.Animations)
+                if (string.Equals(code, layer.Code, StringComparison.OrdinalIgnoreCase))
+                {
+                    duplicate = true;
+                    break;
+                }
+            if (!duplicate) destination.Animations.Add(layer.Code);
+        }
     }
 
     private static void InterpolateAnimationState(
@@ -1667,7 +1686,7 @@ public static class DirectorReplayMath
     }
 
     private static int FindExactAnimationStateIndex(
-        IReadOnlyList<DirectorReplayAnimationSample> states,
+        List<DirectorReplayAnimationSample> states,
         DirectorReplayAnimationSample target)
     {
         string targetStateCode = string.IsNullOrWhiteSpace(target.StateCode)
@@ -1691,40 +1710,10 @@ public static class DirectorReplayMath
         return -1;
     }
 
-    private static bool AnimationSetsMatch(
-        IReadOnlyList<DirectorReplayAnimationSample> left,
-        IReadOnlyList<DirectorReplayAnimationSample> right)
-    {
-        if (left.Count == 0 || left.Count != right.Count)
-        {
-            return false;
-        }
-
-        HashSet<int> matched = new();
-        foreach (DirectorReplayAnimationSample state in left)
-        {
-            int match = FindAnimationStateIndex(right, state, matched);
-            if (match < 0)
-            {
-                return false;
-            }
-            matched.Add(match);
-        }
-        return true;
-    }
-
-    private static DirectorReplayAnimationSample? FindAnimationState(
-        IReadOnlyList<DirectorReplayAnimationSample> states,
-        DirectorReplayAnimationSample target)
-    {
-        int index = FindAnimationStateIndex(states, target, excluded: null);
-        return index < 0 ? null : states[index];
-    }
-
     private static int FindAnimationStateIndex(
-        IReadOnlyList<DirectorReplayAnimationSample> states,
+        List<DirectorReplayAnimationSample> states,
         DirectorReplayAnimationSample target,
-        IReadOnlySet<int>? excluded)
+        ReadOnlySpan<bool> excluded)
     {
         string targetStateCode = string.IsNullOrWhiteSpace(target.StateCode)
             ? target.Code
@@ -1735,7 +1724,7 @@ public static class DirectorReplayMath
             string candidateStateCode = string.IsNullOrWhiteSpace(candidate.StateCode)
                 ? candidate.Code
                 : candidate.StateCode;
-            if (excluded?.Contains(index) != true
+            if (!excluded[index]
                 && string.Equals(candidate.Code, target.Code, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(
                     candidateStateCode,
@@ -1749,7 +1738,7 @@ public static class DirectorReplayMath
         int fallback = -1;
         for (int index = 0; index < states.Count; index++)
         {
-            if (excluded?.Contains(index) == true
+            if (excluded[index]
                 || !string.Equals(states[index].Code, target.Code, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
@@ -1851,7 +1840,7 @@ public static class DirectorReplayMath
     }
 
     private static Dictionary<string, TValue> CopyDictionary<TValue>(
-        IReadOnlyDictionary<string, TValue>? source,
+        Dictionary<string, TValue>? source,
         Dictionary<string, TValue>? destination)
     {
         destination ??= new Dictionary<string, TValue>(StringComparer.OrdinalIgnoreCase);
