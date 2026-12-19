@@ -8,6 +8,8 @@ Versions follow `modinfo.json`, newest first. Each date marks the commit that fi
 
 [1.0.4-pre.8 → 1.0.4-pre.9 · f8f0149...8c3a842](https://github.com/vscn-studio/vs_director/compare/f8f014915162fbcef6d9d77eca045c0f7988076c...8c3a842f9aefd8cee777f16d5881d387f07a427c)
 
+**贡献者 / Contributors** · [@TGU-HansJack](https://github.com/TGU-HansJack)
+
 **中文**
 
 - 使用 OBS 并启用 WebSocket 后，可在暂停菜单点击“准备离屏”，在 OBS 中预览构图。调整视角后点击“开始录制”锁定机位，或点击“取消准备”退出预览。预览最高 30 fps，正式录制沿用设置的帧率。
@@ -24,9 +26,20 @@ Versions follow `modinfo.json`, newest first. Each date marks the commit that fi
 - Replay capture reuses item, entity and animation data to reduce allocations. Playback and export size the cache to the cast and prefetch pose pages to reduce repeated decoding in crowded scenes.
 - Prevented replay block entities from reserving duplicate OpenAL sources for loops already present on the audio timeline.
 
+<details>
+<summary>提交明细 / Commit details · 1 commit</summary>
+
+| 提交 / Commit | 作者 / Author | 改动 | Change |
+| --- | --- | --- | --- |
+| [`8c3a842`](https://github.com/vscn-studio/vs_director/commit/8c3a842f9aefd8cee777f16d5881d387f07a427c) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 新增 OBS 离屏构图预览，优化 FFmpeg 传输、回放录制、分页读取和循环音效处理 | Added OBS offscreen previews and optimized FFmpeg transfers, replay capture, page reads and loop audio |
+
+</details>
+
 ## 1.0.4-pre.8 · 2026-12-18
 
 [1.0.4-pre.7 → 1.0.4-pre.8 · 049965b...f8f0149](https://github.com/vscn-studio/vs_director/compare/049965bfb19bb0bffdfd75bd195e6446b7852ed9...f8f014915162fbcef6d9d77eca045c0f7988076c)
+
+**贡献者 / Contributors** · [@TGU-HansJack](https://github.com/TGU-HansJack)
 
 **中文**
 
@@ -42,9 +55,40 @@ Versions follow `modinfo.json`, newest first. Each date marks the commit that fi
 - Reduced OBS offscreen rendering work and fixed discontinuous third-person turns at lower offscreen frame rates.
 - Improved voice clip placement and feedback when a track lacks space. Fixed empty timeline labels interrupting workspace rendering.
 
+<details>
+<summary>提交明细 / Commit details · 21 commits</summary>
+
+| 提交 / Commit | 作者 / Author | 改动 | Change |
+| --- | --- | --- | --- |
+| [`a03887a`](https://github.com/vscn-studio/vs_director/commit/a03887a4e724b1f15a28f985d5efe5c079f24932) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 改进语音片段在时间轴上的放置和编辑 | Improved voice clip placement and editing on the timeline |
+| [`c3ffd7c`](https://github.com/vscn-studio/vs_director/commit/c3ffd7c0e096e3131bda21e6ce18cb4f1eb8538b) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 重构共用的时间轴绘制代码 | Refactored the shared timeline drawing code |
+| [`6251642`](https://github.com/vscn-studio/vs_director/commit/62516426f4e7f596a7f6e4c9e9003a461ea6e61e) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 移除部分 Vintage Story 1.23 API 兼容代码 | Removed compatibility code for several Vintage Story 1.23 APIs |
+| [`07cdc64`](https://github.com/vscn-studio/vs_director/commit/07cdc64c69741c32f4f934c07ee051e75b735cfb) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 在创作工作区显示绘制错误 | Made creation workspace rendering errors visible |
+| [`a5efd5d`](https://github.com/vscn-studio/vs_director/commit/a5efd5dbbda5fa3031bc256366681ba320ba2c0a) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 为工作区 ImGui 绘制回调添加诊断信息 | Added diagnostics for workspace ImGui rendering callbacks |
+| [`9764851`](https://github.com/vscn-studio/vs_director/commit/97648519c69956c61fa8e81a32b63fc1adb7867a) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 修复空标签导致时间轴绘制中断的问题 | Fixed empty timeline labels interrupting workspace rendering |
+| [`3427507`](https://github.com/vscn-studio/vs_director/commit/34275073b12d925783101d08ba20997fa7ea1895) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 降低回放录制和 OBS 离屏渲染开销 | Reduced replay capture and OBS offscreen rendering overhead |
+| [`3c9094f`](https://github.com/vscn-studio/vs_director/commit/3c9094f37d4134f31209538c626d24163aa162d1) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 减少回放采样数据编码时的内存分配 | Reduced allocations when encoding replay samples |
+| [`4251c7f`](https://github.com/vscn-studio/vs_director/commit/4251c7f9bad4bc0ed337447445519d59d72a0747) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 优化回放原生状态数据的分页存储 | Optimized how replay pages store native state |
+| [`0451656`](https://github.com/vscn-studio/vs_director/commit/0451656ce2340408fb126c723f2b651a1b52a947) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 保持不同离屏帧率下第三人称转身动作的连续性 | Preserved third-person turns across paced offscreen frames |
+| [`eeb729e`](https://github.com/vscn-studio/vs_director/commit/eeb729ea425a42ef6d784b29e1680692e3431464) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 改进录制卡顿后的恢复并减少内存分配 | Improved recovery after capture stalls and reduced allocations |
+| [`7e3896a`](https://github.com/vscn-studio/vs_director/commit/7e3896a2a90aa95071b6e330f629db4323149928) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 适配 Vintage Story 1.23 的浏览器打开接口 | Added support for the Vintage Story 1.23 browser API |
+| [`af42dfc`](https://github.com/vscn-studio/vs_director/commit/af42dfc946f941c535f8bab7b0e217e235ce6ff9) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 优化回放快照调度和动画分页 | Optimized replay snapshot scheduling and animation pages |
+| [`04e74b7`](https://github.com/vscn-studio/vs_director/commit/04e74b7942cad71d841036da3c1cdf80c7eff088) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 新增回放数据基准测试并修正初始快照时机 | Added replay data benchmarks and fixed initial snapshot timing |
+| [`a79d6bc`](https://github.com/vscn-studio/vs_director/commit/a79d6bc9ee87d0d65dcce72ecb0f2601d485f5ed) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 复用回放录制缓冲区并引入 V3 容器 | Added pooled capture buffers and the V3 replay container |
+| [`62bc1a2`](https://github.com/vscn-studio/vs_director/commit/62bc1a24e2e9ca9e2c2aac71f784c1847cae94e1) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 优化回放录制和 V3 格式转换 | Optimized replay capture and conversion to V3 |
+| [`2c6e296`](https://github.com/vscn-studio/vs_director/commit/2c6e2968af27f25d0df0d75ec88a8d01beb40bd2) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 优化回放分页读取和录制时的扫描 | Optimized replay page reads and capture scans |
+| [`85863db`](https://github.com/vscn-studio/vs_director/commit/85863db91f9c15a470508545064897e27d2a0108) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 优化回放元素的关键帧采样 | Optimized replay element keyframe sampling |
+| [`c3fb3f9`](https://github.com/vscn-studio/vs_director/commit/c3fb3f9163e4d326d539910632a0648cd1e47aef) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 减少录制时重复创建角色标识的开销 | Avoided repeated actor key allocations during capture |
+| [`4bb7e9b`](https://github.com/vscn-studio/vs_director/commit/4bb7e9bba9b39dcffa91939db8df7616a9b2334a) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 优化离屏视野剔除和回放启动 | Optimized offscreen culling and replay startup |
+| [`f8f0149`](https://github.com/vscn-studio/vs_director/commit/f8f014915162fbcef6d9d77eca045c0f7988076c) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 默认开放纯客户端功能，允许管理员按服务器和玩家调整权限 | Enabled client-only tools by default with server-wide and per-player controls |
+
+</details>
+
 ## 1.0.4-pre.7 · 2026-11-27
 
 [1.0.4-pre.6 → 1.0.4-pre.7 · 246f2ec...049965b](https://github.com/vscn-studio/vs_director/compare/246f2ec12daf08c728298a14174b9f7810581769...049965bfb19bb0bffdfd75bd195e6446b7852ed9)
+
+**贡献者 / Contributors** · [@TGU-HansJack](https://github.com/TGU-HansJack)
 
 **中文**
 
@@ -60,9 +104,25 @@ Versions follow `modinfo.json`, newest first. Each date marks the commit that fi
 - Added FreeTrack head tracking with editable camera and motion groups. Replay preset groups can be collapsed, disabled or deleted together. Replay editing supports undo and redo.
 - Added microphone voiceovers, WAV import, voice clip trimming, gain controls and optional RNNoise suppression.
 
+<details>
+<summary>提交明细 / Commit details · 4 commits</summary>
+
+| 提交 / Commit | 作者 / Author | 改动 | Change |
+| --- | --- | --- | --- |
+| [`cd69fe9`](https://github.com/vscn-studio/vs_director/commit/cd69fe9cb8728392daedb76e03a3d0e23256b35d) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 修正 macOS 架构校验时的 lipo 参数顺序 | Corrected the lipo argument order for macOS architecture checks |
+| [`9fc2bce`](https://github.com/vscn-studio/vs_director/commit/9fc2bce065ccbf9e958d6f2bbcb5cd8ee81412ef) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 新增分组头部运动录制，改进回放编辑与跳转后的状态恢复 | Added grouped head-motion recording and improved replay editing and state restoration after seeks |
+| [`e80fc68`](https://github.com/vscn-studio/vs_director/commit/e80fc68a43ef699a2abc0bebff2d96ac5825e706) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 改进回放录制与导出、工作区界面和服务端权限 | Improved replay capture and export, workspace UI and server permissions |
+| [`049965b`](https://github.com/vscn-studio/vs_director/commit/049965bfb19bb0bffdfd75bd195e6446b7852ed9) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 优化回放读取，新增语音编辑工具并更新工作区 | Optimized replay reads, added voice editing tools and updated the workspace |
+
+</details>
+
 ## 1.0.4-pre.6 · 2026-11-23
 
 [1.0.4-pre.5 → 1.0.4-pre.6 · 3f27f68...246f2ec](https://github.com/vscn-studio/vs_director/compare/3f27f68a66414e071991e781b41f36f6f33c235c...246f2ec12daf08c728298a14174b9f7810581769)
+
+**贡献者 / Contributors** · [@TGU-HansJack](https://github.com/TGU-HansJack) · [@HanosThePlacid](https://github.com/HanosThePlacid)
+
+**首次贡献 / First contribution** · [@HanosThePlacid](https://github.com/HanosThePlacid) · [PR #2](https://github.com/vscn-studio/vs_director/pull/2) · 回放摄影机预设库 / Replay camera preset library
 
 **中文**
 
@@ -78,9 +138,25 @@ Versions follow `modinfo.json`, newest first. Each date marks the commit that fi
 - Completed Simplified Chinese translations and added system font fallback for missing Chinese glyphs while preserving FontSettings preferences.
 - Improved macOS and Linux OBS plugin packaging and verification of accompanying sources and licences.
 
+<details>
+<summary>提交明细 / Commit details · 6 commits</summary>
+
+| 提交 / Commit | 作者 / Author | 改动 | Change |
+| --- | --- | --- | --- |
+| [`f51bed2`](https://github.com/vscn-studio/vs_director/commit/f51bed29f17966c76c0b99689ff6a6292e6dcc60) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 新增项目贡献指南 | Added contribution guidelines |
+| [`8d2fd2e`](https://github.com/vscn-studio/vs_director/commit/8d2fd2e24c388b68815484ac04e9800144d78d0d) · [PR #2](https://github.com/vscn-studio/vs_director/pull/2) | [@HanosThePlacid](https://github.com/HanosThePlacid) | 新增回放摄影机预设库和配套时间轴元素 | Added the replay camera preset library and supporting timeline elements |
+| [`65b099f`](https://github.com/vscn-studio/vs_director/commit/65b099fd4dea32472e7bf123fc25c25d24700ef6) · [PR #2](https://github.com/vscn-studio/vs_director/pull/2) | [@HanosThePlacid](https://github.com/HanosThePlacid) | 将捕获机位的俯仰角归一化到 −90° 至 90° | Normalized captured camera pitch to the range −90° to 90° |
+| [`e206cc6`](https://github.com/vscn-studio/vs_director/commit/e206cc656dffb258ae3d60e0f524adb94e2e284c) · [PR #2](https://github.com/vscn-studio/vs_director/pull/2) | [@HanosThePlacid](https://github.com/HanosThePlacid) | 新增镜头切换、移到玩家身后和显示完整时间轴的按钮 | Added controls to switch cameras, move behind a player and fit the entire replay |
+| [`f51964b`](https://github.com/vscn-studio/vs_director/commit/f51964bd8b30d474280e62b981ca83a26bcd6475) · [PR #2](https://github.com/vscn-studio/vs_director/pull/2) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 合并回放摄影机预设库和时间轴功能 | Merged the replay camera preset library and timeline features |
+| [`246f2ec`](https://github.com/vscn-studio/vs_director/commit/246f2ec12daf08c728298a14174b9f7810581769) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 修复中文界面显示并改进 OBS 插件打包 | Fixed Chinese UI rendering and improved OBS plugin packaging |
+
+</details>
+
 ## 1.0.4-pre.5 · 2026-11-21
 
 [1.0.4-pre.4 → 1.0.4-pre.5 · 8fb3eb6...3f27f68](https://github.com/vscn-studio/vs_director/compare/8fb3eb66302ab0526dba94ae89b1d0a998b6e60b...3f27f68a66414e071991e781b41f36f6f33c235c)
+
+**贡献者 / Contributors** · [@TGU-HansJack](https://github.com/TGU-HansJack)
 
 **中文**
 
@@ -92,9 +168,21 @@ Versions follow `modinfo.json`, newest first. Each date marks the commit that fi
 - Added support for Vintage Story 1.23.0-pre.1 alongside 1.22.3 in one package, covering replay serialization, camera FOV, offscreen terrain visibility and workspace picking.
 - Switched the interface to the game’s default text font and removed the bundled Noto Sans SC font.
 
+<details>
+<summary>提交明细 / Commit details · 2 commits</summary>
+
+| 提交 / Commit | 作者 / Author | 改动 | Change |
+| --- | --- | --- | --- |
+| [`5000c3b`](https://github.com/vscn-studio/vs_director/commit/5000c3bf399f1ef10e3e8e27b03c61f27836800a) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 在保留 1.22 支持的同时适配 Vintage Story 1.23 | Added Vintage Story 1.23 compatibility alongside 1.22 |
+| [`3f27f68`](https://github.com/vscn-studio/vs_director/commit/3f27f68a66414e071991e781b41f36f6f33c235c) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 改用游戏默认文字字体 | Switched to the game’s default text font |
+
+</details>
+
 ## 1.0.4-pre.4 · 2026-11-20
 
 [1.0.4-pre.3 → 1.0.4-pre.4 · aced76a...8fb3eb6](https://github.com/vscn-studio/vs_director/compare/aced76a91b7ed2e4518d10b19766efac6425c36c...8fb3eb66302ab0526dba94ae89b1d0a998b6e60b)
+
+**贡献者 / Contributors** · [@TGU-HansJack](https://github.com/TGU-HansJack)
 
 **中文**
 
@@ -108,9 +196,25 @@ Versions follow `modinfo.json`, newest first. Each date marks the commit that fi
 - Added blueprint projections from Buildwright `.vsbp` and native schematic `.json` files. Projections support preview, rotation, mirroring and GIF or APNG export through FFmpeg.
 - Expanded particle editing, actor customization, posing and IK tools. Added grouped keyframe operations, world-specific projects and persistent workspace layouts.
 
+<details>
+<summary>提交明细 / Commit details · 6 commits</summary>
+
+| 提交 / Commit | 作者 / Author | 改动 | Change |
+| --- | --- | --- | --- |
+| [`ea235b2`](https://github.com/vscn-studio/vs_director/commit/ea235b229169df37e1a1a74d871545c6e2d35b38) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 改进创作动画、姿态工具和时间轴关键帧编辑 | Improved animation workflows, posing tools and timeline keyframe editing |
+| [`e4ffd71`](https://github.com/vscn-studio/vs_director/commit/e4ffd7149af4ae997c23ab9dc12af3f46a240633) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 改进创作角色，隔离项目录制并限制项目的适用世界 | Improved creation actors, isolated project recordings and scoped projects to their worlds |
+| [`6cb724d`](https://github.com/vscn-studio/vs_director/commit/6cb724d2cbb875f5f99590d740d40003b3cd4b01) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 扩展粒子编辑工具并改进创作预览 | Expanded particle authoring and improved creation previews |
+| [`354fd21`](https://github.com/vscn-studio/vs_director/commit/354fd217d73f0d910fde773cf3d0915cb9ba2395) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 扩展粒子模块并统一工作区设置和面板 | Expanded particle modules and unified workspace settings and panels |
+| [`ea32eee`](https://github.com/vscn-studio/vs_director/commit/ea32eee9743df398c2b7b857dcddaa04da5905af) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 新增蓝图编辑并调整创作工作区导航 | Added blueprint authoring and reorganized creation workspace navigation |
+| [`8fb3eb6`](https://github.com/vscn-studio/vs_director/commit/8fb3eb66302ab0526dba94ae89b1d0a998b6e60b) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 支持纯客户端安装和个人机位 | Made server installation optional and added personal cameras |
+
+</details>
+
 ## 1.0.4-pre.3 · 2026-11-11
 
 [1.0.4-pre.2 → 1.0.4-pre.3 · 4fe12e8...aced76a](https://github.com/vscn-studio/vs_director/compare/4fe12e80fe4f671094ba0e1f270cd336fb0def4d...aced76a91b7ed2e4518d10b19766efac6425c36c)
+
+**贡献者 / Contributors** · [@TGU-HansJack](https://github.com/TGU-HansJack)
 
 **中文**
 
@@ -122,9 +226,24 @@ Versions follow `modinfo.json`, newest first. Each date marks the commit that fi
 - Added the creation workspace for project and model editing, actor animation, inverse kinematics (IK) and performance recording. Clarified usage rights for imported assets.
 - Added a camera observation panel with orbit controls and an orientation gizmo. Improved rotation continuity across angle boundaries, model scale and preview orientation.
 
+<details>
+<summary>提交明细 / Commit details · 5 commits</summary>
+
+| 提交 / Commit | 作者 / Author | 改动 | Change |
+| --- | --- | --- | --- |
+| [`64469a4`](https://github.com/vscn-studio/vs_director/commit/64469a4dcafaffb61d5fec928dd8ee7550f16302) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 修复角度跨界时的旋转跳变和世界空间中的模型尺寸 | Fixed rotation jumps at angle boundaries and corrected model scale in world space |
+| [`b1be3c4`](https://github.com/vscn-studio/vs_director/commit/b1be3c486184fdfd89d5ba710ba8531c808a8e44) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 改进摄影机操控手柄、时间轴图标和预览朝向 | Improved camera gizmos, timeline icons and preview orientation |
+| [`8b63585`](https://github.com/vscn-studio/vs_director/commit/8b6358576bedb5ef295a868a0c5b599fadf92426) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 新增可环绕观察、显示方向的摄影机观察面板 | Added a camera observation dock with orbit controls and an orientation gizmo |
+| [`e854185`](https://github.com/vscn-studio/vs_director/commit/e85418575a1e6fd5b1363d989f8b71745187faa7) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 新增创作工作区、角色动画和表演录制 | Added the creation workspace, actor animation and performance recording |
+| [`aced76a`](https://github.com/vscn-studio/vs_director/commit/aced76a91b7ed2e4518d10b19766efac6425c36c) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 说明导入素材的使用权并发布 pre.3 | Clarified usage rights for imported assets and released pre.3 |
+
+</details>
+
 ## 1.0.4-pre.2 · 2026-11-09
 
 [1.0.4-pre.1 → 1.0.4-pre.2 · 5f5b376...4fe12e8](https://github.com/vscn-studio/vs_director/compare/5f5b37600b3caa94a5ff7b2afd5f3fc32a632a49...4fe12e80fe4f671094ba0e1f270cd336fb0def4d)
+
+**贡献者 / Contributors** · [@TGU-HansJack](https://github.com/TGU-HansJack)
 
 **中文**
 
@@ -136,9 +255,20 @@ Versions follow `modinfo.json`, newest first. Each date marks the commit that fi
 - Added camera translation, rotation, pivot and preview tools. Numeric fields support drag adjustments and direct entry.
 - Fixed camera orientation and included missing licences and third-party notices in release packages.
 
+<details>
+<summary>提交明细 / Commit details · 1 commit</summary>
+
+| 提交 / Commit | 作者 / Author | 改动 | Change |
+| --- | --- | --- | --- |
+| [`4fe12e8`](https://github.com/vscn-studio/vs_director/commit/4fe12e80fe4f671094ba0e1f270cd336fb0def4d) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 新增摄影机编辑与预览，修正朝向并补全许可证 | Added camera editing and previews, corrected orientation and completed licence packaging |
+
+</details>
+
 ## 1.0.4-pre.1 · 2026-11-09
 
 [初始提交 / Initial commit · 5f5b376](https://github.com/vscn-studio/vs_director/commit/5f5b37600b3caa94a5ff7b2afd5f3fc32a632a49)
+
+**贡献者 / Contributors** · [@TGU-HansJack](https://github.com/TGU-HansJack)
 
 **中文**
 
@@ -151,3 +281,12 @@ Versions follow `modinfo.json`, newest first. Each date marks the commit that fi
 - The earliest version in this repository includes saved cameras, free movement, player and entity tracking, and camera paths with keyframes, curves and easing.
 - Record entities, animation, particles, spatial audio and block changes. Edit shots and scenes on the replay timeline and record offscreen through OBS or FFmpeg.
 - Reworked replay curves and camera motion calculations, removed the legacy Studio runtime and reviewed distribution licences.
+
+<details>
+<summary>提交明细 / Commit details · 1 commit</summary>
+
+| 提交 / Commit | 作者 / Author | 改动 | Change |
+| --- | --- | --- | --- |
+| [`5f5b376`](https://github.com/vscn-studio/vs_director/commit/5f5b37600b3caa94a5ff7b2afd5f3fc32a632a49) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 重写回放曲线和摄影机运动计算，移除旧版 Studio 运行时并检查分发许可 | Reworked replay curves and camera motion, removed the Studio runtime and reviewed distribution licences |
+
+</details>
