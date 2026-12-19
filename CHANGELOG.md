@@ -1,12 +1,12 @@
 # VS Director 更新日志 / Changelog
 
-按 `modinfo.json` 中的版本号倒序排列。日期和链接对应仓库中首次写入该版本号的提交。同一版本号下的测试包改动归入包含它们的下一个版本。
+按 `modinfo.json` 中的版本号倒序排列。日期取自首次写入该版本号的提交。点击版本下方的链接可查看从上一版到本版的全部改动。首版链接指向仓库的初始提交。同一版本号下的测试包改动归入包含它们的下一个版本。
 
-Versions follow `modinfo.json`, newest first. Each date and link identifies the commit that first set that version. Changes tested under an existing version number appear in the next version that includes them.
+Versions follow `modinfo.json`, newest first. Each date marks the commit that first set that version. Each link compares the version with its predecessor. The earliest version links to the initial commit. Changes tested under an existing version number appear in the next version that includes them.
 
 ## 1.0.4-pre.9 · 2026-12-20
 
-[8c3a842](https://github.com/vscn-studio/vs_director/commit/8c3a842)
+[1.0.4-pre.8 → 1.0.4-pre.9 · f8f0149...8c3a842](https://github.com/vscn-studio/vs_director/compare/f8f014915162fbcef6d9d77eca045c0f7988076c...8c3a842f9aefd8cee777f16d5881d387f07a427c)
 
 **中文**
 
@@ -26,7 +26,7 @@ Versions follow `modinfo.json`, newest first. Each date and link identifies the 
 
 ## 1.0.4-pre.8 · 2026-12-18
 
-[f8f0149](https://github.com/vscn-studio/vs_director/commit/f8f0149)
+[1.0.4-pre.7 → 1.0.4-pre.8 · 049965b...f8f0149](https://github.com/vscn-studio/vs_director/compare/049965bfb19bb0bffdfd75bd195e6446b7852ed9...f8f014915162fbcef6d9d77eca045c0f7988076c)
 
 **中文**
 
@@ -44,7 +44,7 @@ Versions follow `modinfo.json`, newest first. Each date and link identifies the 
 
 ## 1.0.4-pre.7 · 2026-11-27
 
-[049965b](https://github.com/vscn-studio/vs_director/commit/049965b)
+[1.0.4-pre.6 → 1.0.4-pre.7 · 246f2ec...049965b](https://github.com/vscn-studio/vs_director/compare/246f2ec12daf08c728298a14174b9f7810581769...049965bfb19bb0bffdfd75bd195e6446b7852ed9)
 
 **中文**
 
@@ -62,7 +62,7 @@ Versions follow `modinfo.json`, newest first. Each date and link identifies the 
 
 ## 1.0.4-pre.6 · 2026-11-23
 
-[246f2ec](https://github.com/vscn-studio/vs_director/commit/246f2ec)
+[1.0.4-pre.5 → 1.0.4-pre.6 · 3f27f68...246f2ec](https://github.com/vscn-studio/vs_director/compare/3f27f68a66414e071991e781b41f36f6f33c235c...246f2ec12daf08c728298a14174b9f7810581769)
 
 **中文**
 
@@ -80,7 +80,7 @@ Versions follow `modinfo.json`, newest first. Each date and link identifies the 
 
 ## 1.0.4-pre.5 · 2026-11-21
 
-[3f27f68](https://github.com/vscn-studio/vs_director/commit/3f27f68)
+[1.0.4-pre.4 → 1.0.4-pre.5 · 8fb3eb6...3f27f68](https://github.com/vscn-studio/vs_director/compare/8fb3eb66302ab0526dba94ae89b1d0a998b6e60b...3f27f68a66414e071991e781b41f36f6f33c235c)
 
 **中文**
 
@@ -94,7 +94,7 @@ Versions follow `modinfo.json`, newest first. Each date and link identifies the 
 
 ## 1.0.4-pre.4 · 2026-11-20
 
-[8fb3eb6](https://github.com/vscn-studio/vs_director/commit/8fb3eb6)
+[1.0.4-pre.3 → 1.0.4-pre.4 · aced76a...8fb3eb6](https://github.com/vscn-studio/vs_director/compare/aced76a91b7ed2e4518d10b19766efac6425c36c...8fb3eb66302ab0526dba94ae89b1d0a998b6e60b)
 
 **中文**
 
@@ -110,7 +110,7 @@ Versions follow `modinfo.json`, newest first. Each date and link identifies the 
 
 ## 1.0.4-pre.3 · 2026-11-11
 
-[aced76a](https://github.com/vscn-studio/vs_director/commit/aced76a)
+[1.0.4-pre.2 → 1.0.4-pre.3 · 4fe12e8...aced76a](https://github.com/vscn-studio/vs_director/compare/4fe12e80fe4f671094ba0e1f270cd336fb0def4d...aced76a91b7ed2e4518d10b19766efac6425c36c)
 
 **中文**
 
@@ -124,7 +124,7 @@ Versions follow `modinfo.json`, newest first. Each date and link identifies the 
 
 ## 1.0.4-pre.2 · 2026-11-09
 
-[4fe12e8](https://github.com/vscn-studio/vs_director/commit/4fe12e8)
+[1.0.4-pre.1 → 1.0.4-pre.2 · 5f5b376...4fe12e8](https://github.com/vscn-studio/vs_director/compare/5f5b37600b3caa94a5ff7b2afd5f3fc32a632a49...4fe12e80fe4f671094ba0e1f270cd336fb0def4d)
 
 **中文**
 
@@ -138,7 +138,7 @@ Versions follow `modinfo.json`, newest first. Each date and link identifies the 
 
 ## 1.0.4-pre.1 · 2026-11-09
 
-[5f5b376](https://github.com/vscn-studio/vs_director/commit/5f5b376)
+[初始提交 / Initial commit · 5f5b376](https://github.com/vscn-studio/vs_director/commit/5f5b37600b3caa94a5ff7b2afd5f3fc32a632a49)
 
 **中文**
 
