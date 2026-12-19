@@ -4,7 +4,7 @@
 
 VS Director is a camera, replay, and scene creation mod for [Vintage Story](https://www.vintagestory.at/). It provides a dockable workspace for composing shots, editing camera paths and recorded scenes, creating visual effects, and exporting video through OBS Studio or FFmpeg.
 
-The mod supports local client workflows and optional server features for permissions, remote camera access, and recording coordination. English and Simplified Chinese interfaces are available.
+The mod supports local client workflows and optional server features for permissions, remote camera access, and recording coordination. English and Simplified Chinese interfaces are available. See the [changelog](CHANGELOG.md) for features and fixes by version.
 
 ## Requirements and installation
 
