@@ -5,6 +5,7 @@ internal static class ReplayElementGroupChecks
 {
     internal static void Run()
     {
+        CheckCalendarTransitions();
         var timeline = new DirectorReplayViewportTimeline();
         timeline.Visuals.Environment.Season = .7f;
         var group = new DirectorReplayElementTrack { TrackType = DirectorReplayElementTrackType.PresetGroup, Name = "Noir" };
@@ -87,5 +88,66 @@ internal static class ReplayElementGroupChecks
         Check.Equal(1, timeline.ElementKeyframes.Count);
         Check.False(timeline.Tracks.Any(t => t.ParentGroupId == group.Id));
         Check.Equal(DirectorReplayWeatherMode.Recorded, DirectorReplayVisualElements.Evaluate(timeline, 3).Environment.Weather);
+    }
+
+    private static void CheckCalendarTransitions()
+    {
+        var source = new DirectorReplayViewportTimeline();
+        var track = new DirectorReplayElementTrack { TrackType = DirectorReplayElementTrackType.Weather };
+        source.Tracks.Add(track);
+        foreach (int i in new[] { 0, 1 })
+        {
+            var visuals = source.Visuals.DeepClone();
+            visuals.Environment.OverrideTime = visuals.Environment.OverrideSeason = true;
+            visuals.Environment.Season = i;
+            visuals.Environment.TimeOfDayTick = i == 0 ? 6000 : 18000;
+            visuals.Environment.Weather = i == 0 ? DirectorReplayWeatherMode.Rain : DirectorReplayWeatherMode.Snow;
+            source.ElementKeyframes.Add(new()
+            {
+                TrackId = track.Id, TrackType = track.TrackType, TimeSeconds = i * 10,
+                VisualSettings = visuals, InterpolationToNext = DirectorReplayElementInterpolation.Linear
+            });
+        }
+        source.ElementKeyframes.Add(new() { TrackId = track.Id, TrackType = track.TrackType, TimeSeconds = 12, EndsElement = true });
+        var doc = new DirectorReplayDocument { DurationSeconds = 15, ViewportTimeline = source };
+        var edits = DirectorReplayTimelineEditIO.Create(doc);
+        DirectorReplayTimelineEditIO.Apply(doc, JsonSerializer.Deserialize<DirectorReplayTimelineEditDocument>(
+            JsonSerializer.Serialize(edits))!);
+        var timeline = doc.ViewportTimeline;
+        DirectorReplayEnvironmentVisuals At(double time) => DirectorReplayVisualElements.Evaluate(timeline, time).Environment;
+        var first = timeline.ElementKeyframes.First(k => k.TimeSeconds == 0);
+        var second = timeline.ElementKeyframes.First(k => k.TimeSeconds == 10);
+        Check.Equal(DirectorReplayElementInterpolation.Linear, first.InterpolationToNext);
+        Check.NearlyEqual(.25, At(2.5).Season);
+        Check.Equal(12000, At(5).TimeOfDayTick);
+        Check.Equal(DirectorReplayWeatherMode.Rain, At(9).Weather);
+        Check.Equal(DirectorReplayWeatherMode.Snow, At(10).Weather);
+        Check.NearlyEqual(1, At(11).Season);
+        Check.False(At(12).OverrideSeason);
+        Check.False(At(12).OverrideTime);
+        Check.NearlyEqual(0, first.VisualSettings!.Environment.Season);
+        first.InterpolationToNext = DirectorReplayElementInterpolation.Hold;
+        Check.NearlyEqual(0, At(9).Season);
+        Check.Equal(6000, At(9).TimeOfDayTick);
+        first.InterpolationToNext = DirectorReplayElementInterpolation.EaseIn;
+        Check.NearlyEqual(1 - Math.Cos(Math.PI / 4), At(5).Season);
+        first.InterpolationToNext = DirectorReplayElementInterpolation.Linear;
+        first.VisualSettings.Environment.Season = 1;
+        Check.NearlyEqual(1, At(5).Season);
+        first.VisualSettings.Environment.TimeOfDayTick = 0;
+        second.VisualSettings!.Environment.TimeOfDayTick = 24000;
+        Check.Equal(12000, At(5).TimeOfDayTick);
+        first.VisualSettings.Environment.Season = .875f;
+        second.VisualSettings!.Environment.Season = .125f;
+        first.VisualSettings.Environment.TimeOfDayTick = 23000;
+        second.VisualSettings.Environment.TimeOfDayTick = 1000;
+        Check.NearlyEqual(0, At(5).Season);
+        Check.Equal(0, At(5).TimeOfDayTick);
+        second.VisualSettings.Environment.OverrideSeason = false;
+        Check.NearlyEqual(.875, At(5).Season);
+        Check.Equal(0, At(5).TimeOfDayTick);
+        Check.False(At(10).OverrideSeason);
+        timeline.Tracks.Single().Enabled = false;
+        Check.False(At(5).OverrideTime);
     }
 }

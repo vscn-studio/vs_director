@@ -158,6 +158,7 @@ internal static class SmokeTests
         ("replay world state normalization and chunk RLE", RunSync(ReplayWorldStateAndChunkRleWork)),
         ("replay pause resync compares final block state", RunSync(ReplayPauseResyncComparesFinalBlockState)),
         ("quick replay policy skips world reconstruction", RunSync(QuickReplayPolicySkipsWorldReconstruction)),
+        ("unlimited recording preserves all loaded actors", RunSync(ReplayRecordingUnlimitedActors)),
         ("replay recording reserves capacity for transient actors", RunSync(ReplayRecordingReservesTransientActors)),
         ("replay actor animation forcing respects current view", RunSync(ReplayActorAnimationForcingRespectsCurrentView)),
         ("replay actor scheduling uses distance intervals", RunSync(ReplayActorSchedulingUsesDistanceIntervals)),
@@ -7377,6 +7378,48 @@ internal static class SmokeTests
         Check.True(DirectorReplayPlaybackPolicy.ShouldResetActorAnimationManager(
             forceAnimations: true,
             hasExactRecordedStates: false));
+    }
+
+    private static void ReplayRecordingUnlimitedActors()
+    {
+        var config = new DirectorConfig();
+        Check.Equal(256, config.ReplayMaxActors);
+        config.ReplayMaxActors = -1;
+        config.Normalize();
+        Check.Equal(1, config.ReplayMaxActors);
+        config.ReplayMaxActors = 0;
+        config.Normalize();
+        var active = new DirectorConfig();
+        active.CopyFrom(config);
+        Check.Equal(0, active.ReplayMaxActors);
+        Check.Equal(0, DirectorReplayActorSchedulingPolicy.ResolveTransientActorReserve(0));
+        Check.True(DirectorReplayActorSchedulingPolicy.CanAllocateRecordingActor(4096, 0, 0, false));
+        Check.True(DirectorReplayActorSchedulingPolicy.CanAllocateRecordingActor(4096, 64, 0, true));
+
+        const int count = 2100;
+        var document = new DirectorReplayDocument
+        {
+            DurationSeconds = 1,
+            UseV3Pages = true,
+            CaptureSettings = new ReplayCaptureSettings(30, 2, 0, false, 0, false, false, 0)
+        };
+        for (int id = 1; id <= count; id++)
+        {
+            var actor = new DirectorReplayActorTrack { EntityId = id };
+            actor.Samples.Add(new DirectorReplayActorSample { X = id, TimeSeconds = 1 });
+            document.Actors.Add(actor);
+        }
+
+        string path = Path.Combine(Path.GetTempPath(), $"director-unlimited-{Guid.NewGuid():N}.vsdreplay");
+        try
+        {
+            DirectorReplayIO.Save(path, document, DirectorReplayCompressionProfile.Fastest);
+            var playback = DirectorReplayIO.LoadPagedAsync(path).GetAwaiter().GetResult();
+            Check.Equal(0, playback.CaptureSettings!.MaximumActors);
+            Check.Equal(count, playback.Actors.Count);
+            Check.Equal((double)count, playback.Actors.Single(t => t.EntityId == count).Samples[0].X);
+        }
+        finally { File.Delete(path); }
     }
 
     private static void ReplayRecordingReservesTransientActors()

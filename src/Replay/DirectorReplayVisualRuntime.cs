@@ -121,8 +121,9 @@ internal sealed class DirectorReplayVisualEnvironmentController
 {
     private readonly ICoreClientAPI capi;
     private readonly ClientMain game;
+    private static DirectorReplayVisualEnvironmentController? ambientController;
     private AmbientState? previousAmbient;
-    private ShaderState? previousShader;
+    private float? previousNearClip;
 
     internal DirectorReplayVisualEnvironmentController(ICoreClientAPI capi, ClientMain game)
     {
@@ -149,7 +150,8 @@ internal sealed class DirectorReplayVisualEnvironmentController
         if (needsAmbientOverride)
         {
             AmbientManager ambient = game.AmbientManager;
-            previousAmbient = AmbientState.Capture(ambient);
+            previousAmbient = AmbientState.Capture(ambient, normalized);
+            ambientController = this;
             DirectorReplayVisualRuntime.ApplyAmbientOverrides(ambient);
         }
         ApplyShader(normalized);
@@ -166,8 +168,21 @@ internal sealed class DirectorReplayVisualEnvironmentController
         DirectorReplayVisualRuntime.ReplaySpeed = 1d;
     }
 
+    internal static void CaptureNativeAmbient(AmbientManager ambient)
+    {
+        if (ambientController is { previousAmbient: not null } controller
+            && ReferenceEquals(controller.game.AmbientManager, ambient)
+            && DirectorReplayVisualRuntime.Applied is { } visuals)
+        {
+            // The native ambient pass has just produced a fresh unmodified
+            // blend. Keep it as the baseline for disabling/changing overrides.
+            controller.previousAmbient = AmbientState.Capture(ambient, visuals);
+        }
+    }
+
     private void RestoreAmbient()
     {
+        if (ReferenceEquals(ambientController, this)) ambientController = null;
         if (previousAmbient is not AmbientState state)
         {
             return;
@@ -184,150 +199,45 @@ internal sealed class DirectorReplayVisualEnvironmentController
             return;
         }
 
+        // Restoring an entire shader snapshot here also rewound the season
+        // and animation counters updated by the engine since the last frame.
         DefaultShaderUniforms uniforms = capi.Render.ShaderUniforms;
-        previousShader = ShaderState.Capture(uniforms);
-
-        if (camera.OverrideNearClip)
-        {
-            uniforms.ZNear = camera.NearClip;
-        }
+        previousNearClip = uniforms.ZNear;
+        uniforms.ZNear = camera.NearClip;
     }
 
     private void RestoreShader()
     {
-        if (previousShader is not ShaderState state)
-        {
-            return;
-        }
-        state.Restore(capi.Render.ShaderUniforms);
-        previousShader = null;
+        if (previousNearClip is not float nearClip) return;
+        capi.Render.ShaderUniforms.ZNear = nearClip;
+        previousNearClip = null;
     }
 
-    private readonly record struct ShaderState(
-        float ZNear,
-        float SunlightExtraBrightness,
-        float SunSpecularIntensity,
-        float WindSpeed,
-        float WindWaveIntensity,
-        float WindWaveCounter,
-        float WindWaveCounterHigh,
-        float WaterWaveIntensity,
-        float WaterWaveCounter,
-        float WaterFlowCounter,
-        float WaterStillCounter,
-        float CameraUnderwater,
-        float TimeCounter,
-        float ExtraBloom,
-        float ExtraContrast,
-        float DamageVignette,
-        float ExtraSepia,
-        float GlitchStrength,
-        float GlitchWaviness,
-        float GlobalWorldWarp,
-        float PerceptionEffectIntensity,
-        float SeasonRel,
-        float SeasonTemperature,
-        Vec4f WaterMurkColor,
-        int PointLightsCount)
-    {
-        internal static ShaderState Capture(DefaultShaderUniforms value)
-            => new(
-                value.ZNear,
-                value.SunlightExtraBrightness,
-                value.SunSpecularIntensity,
-                value.WindSpeed,
-                value.WindWaveIntensity,
-                value.WindWaveCounter,
-                value.WindWaveCounterHighFreq,
-                value.WaterWaveIntensity,
-                value.WaterWaveCounter,
-                value.WaterFlowCounter,
-                value.WaterStillCounter,
-                value.CameraUnderwater,
-                value.TimeCounter,
-                value.ExtraBloom,
-                value.ExtraContrastLevel,
-                value.DamageVignetting,
-                value.ExtraSepia,
-                value.GlitchStrength,
-                value.GlitchWaviness,
-                value.GlobalWorldWarp,
-                value.PerceptionEffectIntensity,
-                value.SeasonRel,
-                value.SeasonTemperature,
-                value.WaterMurkColor.Clone(),
-                value.PointLightsCount);
-
-        internal void Restore(DefaultShaderUniforms value)
-        {
-            value.ZNear = ZNear;
-            value.SunlightExtraBrightness = SunlightExtraBrightness;
-            value.SunSpecularIntensity = SunSpecularIntensity;
-            value.WindSpeed = WindSpeed;
-            value.WindWaveIntensity = WindWaveIntensity;
-            value.WindWaveCounter = WindWaveCounter;
-            value.WindWaveCounterHighFreq = WindWaveCounterHigh;
-            value.WaterWaveIntensity = WaterWaveIntensity;
-            value.WaterWaveCounter = WaterWaveCounter;
-            value.WaterFlowCounter = WaterFlowCounter;
-            value.WaterStillCounter = WaterStillCounter;
-            value.CameraUnderwater = CameraUnderwater;
-            value.TimeCounter = TimeCounter;
-            value.ExtraBloom = ExtraBloom;
-            value.ExtraContrastLevel = ExtraContrast;
-            value.DamageVignetting = DamageVignette;
-            value.ExtraSepia = ExtraSepia;
-            value.GlitchStrength = GlitchStrength;
-            value.GlitchWaviness = GlitchWaviness;
-            value.GlobalWorldWarp = GlobalWorldWarp;
-            value.PerceptionEffectIntensity = PerceptionEffectIntensity;
-            value.SeasonRel = SeasonRel;
-            value.SeasonTemperature = SeasonTemperature;
-            value.WaterMurkColor = WaterMurkColor.Clone();
-            value.PointLightsCount = PointLightsCount;
-        }
-    }
-
+    // Release only fields this controller changed. The engine refreshes all
+    // ambient values before rendering. Restoring a complete previous snapshot
+    // here rewinds current-frame sunlight, cloud brightness and weather colors.
     private readonly record struct AmbientState(
-        Vec4f FogColor,
-        Vec3f AmbientColor,
+        Vec4f? FogColor,
         float FogDensity,
-        float FogMinimum,
-        float FlatFogDensity,
-        float FlatFogOffset,
-        float FlatFogShaderY,
-        float CloudBrightness,
-        float CloudDensity,
-        float SceneBrightness,
-        float FogBrightness)
+        float? CloudDensity,
+        float? SceneBrightness)
     {
-        internal static AmbientState Capture(AmbientManager manager)
+        internal static AmbientState Capture(AmbientManager manager, DirectorReplayVisualSettings visuals)
             => new(
-                manager.BlendedFogColor.Clone(),
-                manager.BlendedAmbientColor.Clone(),
+                visuals.Environment.OverrideFog ? manager.BlendedFogColor.Clone() : null,
                 manager.BlendedFogDensity,
-                manager.BlendedFogMin,
-                manager.BlendedFlatFogDensity,
-                manager.BlendedFlatFogYOffset,
-                manager.BlendedFlatFogYPosForShader,
-                manager.BlendedCloudBrightness,
-                manager.BlendedCloudDensity,
-                manager.BlendedSceneBrightness,
-                manager.BlendedFogBrightness);
+                visuals.Sky.OverrideClouds ? manager.BlendedCloudDensity : null,
+                visuals.Environment.FullBright ? manager.BlendedSceneBrightness : null);
 
         internal void Restore(AmbientManager manager)
         {
-            manager.BlendedFogColor.Set(FogColor.X, FogColor.Y, FogColor.Z, FogColor.W);
-            manager.BlendedAmbientColor.Set(AmbientColor.X, AmbientColor.Y, AmbientColor.Z);
-            manager.BlendedFogDensity = FogDensity;
-            manager.BlendedFogMin = FogMinimum;
-            manager.BlendedFlatFogDensity = FlatFogDensity;
-            manager.BlendedFlatFogYOffset = FlatFogOffset;
-            manager.BlendedFlatFogYPosForShader = FlatFogShaderY;
-            manager.BlendedCloudBrightness = CloudBrightness;
-            manager.BlendedCloudDensity = CloudDensity;
-            manager.BlendedSceneBrightness = SceneBrightness;
-            manager.BlendedFogBrightness = FogBrightness;
+            if (FogColor is { } fog)
+            {
+                manager.BlendedFogColor.Set(fog.X, fog.Y, fog.Z, fog.W);
+                manager.BlendedFogDensity = FogDensity;
+            }
+            if (CloudDensity is float clouds) manager.BlendedCloudDensity = clouds;
+            if (SceneBrightness is float brightness) manager.BlendedSceneBrightness = brightness;
         }
     }
 }

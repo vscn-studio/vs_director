@@ -1541,6 +1541,7 @@ public sealed partial class VSDirectorModSystem : ModSystem
         ReplayItemRendererVisibilityPatch.TryPatch(harmony, api.Logger);
         ReplayHideWaterSurfaceVisibilityPatch.TryPatch(harmony, api.Logger);
         ReplayFallingBlockIsolationPatch.TryPatch(harmony, api.Logger);
+        ReplayModEntityRenderPatch.TryPatch(harmony, api.Logger);
         ReplayRemoteParticleViewPatch.TryPatch(harmony, api.Logger);
         DirectorReplayWeatherVisualPatch.TryPatch(harmony, api.Logger);
         ReplayChunkTessellationRevisionPatch.TryPatch(harmony, api.Logger);
@@ -5017,7 +5018,9 @@ public sealed partial class VSDirectorModSystem : ModSystem
             config.ObsWebSocketUrl,
             string.IsNullOrEmpty(config.ObsWebSocketPassword) ? Lang.Get("vsdirector:off") : Lang.Get("vsdirector:on"),
             config.ReplaySampleRate.ToString("0.##", CultureInfo.InvariantCulture),
-            config.ReplayMaxActors,
+            config.ReplayMaxActors == DirectorReplayActorSchedulingPolicy.UnlimitedActors
+                ? Lang.Get("vsdirector:replay-actors-unlimited")
+                : config.ReplayMaxActors.ToString(CultureInfo.InvariantCulture),
             config.LockInputDuringReplay ? Lang.Get("vsdirector:on") : Lang.Get("vsdirector:off"),
             config.ReplayCaptureWorld ? Lang.Get("vsdirector:on") : Lang.Get("vsdirector:off"),
             config.ReplaySnapshotRadiusChunks,

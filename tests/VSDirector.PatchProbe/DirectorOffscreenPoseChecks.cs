@@ -81,6 +81,8 @@ internal static class DirectorOffscreenPoseChecks
         if (Render(2f).Body != 2f) throw new Exception("A new capture reused the preceding take's body yaw.");
         Console.WriteLine("PASS native third-person body follow across OBS gaps and multiple views");
         CheckBed(entity, client);
+        CheckOffscreenCarryAnimator(entity);
+        CheckOffscreenMountedEntityMatrix();
         var translation = typeof(VSDirectorModSystem).Assembly.GetType(
             "VSDirector.Rendering.DirectorOffscreenEngineState+ShadowTranslation", true)!;
         float[] matrix = [0, 2, 0, 0, -1, 0, 0, 0, 0, 0, .5f, 0, .5f, .5f, .5f, 1];
@@ -92,6 +94,64 @@ internal static class DirectorOffscreenPoseChecks
         AccessTools.Method(translation, "Restore").Invoke(shift, null);
         if (!matrix.SequenceEqual(original)) throw new Exception("Main view shadow matrix changed.");
         Console.WriteLine("PASS camera-relative shadow map translation and exact restoration");
+    }
+
+    private static void CheckOffscreenCarryAnimator(Player entity)
+    {
+        Type assemblyType = typeof(VSDirectorModSystem).Assembly.GetType(
+            "VSDirector.Rendering.DirectorOffscreenPlayerAnimationManagerPatch", true)!;
+        var postfix = AccessTools.Method(assemblyType, "Postfix")!;
+        var enter = AccessTools.Method(typeof(VSDirectorModSystem).Assembly.GetType(
+            "VSDirector.Rendering.DirectorOffscreenRenderRuntime", true)!, "Enter")!;
+        var view = new DirectorOffscreenViewRequest
+        {
+            RenderEntities = true,
+            RenderLocalPlayer = false,
+            Pose = new(0, 0, 0, 0, 0, 0, 0, 70)
+        };
+        object?[] arguments = [entity, ProbeDispatchProxy.Create<IAnimationManager>((method, _) =>
+            ProbeDispatchProxy.DefaultValue(method.ReturnType))];
+        using ((IDisposable)enter.Invoke(null, [view, 1L])!)
+        {
+            postfix.Invoke(null, arguments);
+            if (!ReferenceEquals(arguments[1], entity.TpAnimManager))
+                throw new Exception("Hidden local player did not expose its third-person attachment animator to Carry On.");
+        }
+        Console.WriteLine("PASS hidden local body retains third-person Carry On attachment poses in offscreen views");
+    }
+
+    private static void CheckOffscreenMountedEntityMatrix()
+    {
+        var assembly = typeof(VSDirectorModSystem).Assembly;
+        var rendererType = typeof(EntityShapeRenderer);
+        var renderer = (EntityShapeRenderer)RuntimeHelpers.GetUninitializedObject(rendererType);
+        var mountable = ProbeDispatchProxy.Create<IMountable>((method, _) =>
+            ProbeDispatchProxy.DefaultValue(method.ReturnType));
+        var mountableField = AccessTools.Field(rendererType, "ims")
+            ?? throw new Exception("EntityShapeRenderer mountable field was not found.");
+        mountableField.SetValue(renderer, mountable);
+        var patch = assembly.GetType("VSDirector.Rendering.DirectorOffscreenMountModelMatrixPatch", true)!;
+        var prefix = AccessTools.Method(patch, "Prefix")!;
+        var finalizer = AccessTools.Method(patch, "Finalizer")!;
+        object?[] state = [renderer, null];
+        prefix.Invoke(null, state);
+        if (state[1] is not null || !ReferenceEquals(mountableField.GetValue(renderer), mountable))
+            throw new Exception("Main camera rendering must leave native mount state alone.");
+        var enter = AccessTools.Method(assembly.GetType("VSDirector.Rendering.DirectorOffscreenRenderRuntime", true)!, "Enter")!;
+        using ((IDisposable)enter.Invoke(null, [new DirectorOffscreenViewRequest
+        {
+            RenderEntities = true,
+            Pose = new(3, 4, 5, 0, 0, 0, 0, 70)
+        }, 2L])!)
+        {
+            prefix.Invoke(null, state);
+            if (mountableField.GetValue(renderer) is not null || !ReferenceEquals(state[1], mountable))
+                throw new Exception("Offscreen mount renderer retained main-camera-relative placement.");
+            finalizer.Invoke(null, [renderer, state[1], null]);
+        }
+        if (!ReferenceEquals(mountableField.GetValue(renderer), mountable))
+            throw new Exception("Offscreen mount renderer did not restore its mountable interface.");
+        Console.WriteLine("PASS offscreen mounted vehicle uses camera-relative world position and restores native mount state");
     }
 
     private static void CheckBed(Player entity, ClientPlayer client)

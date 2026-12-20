@@ -128,7 +128,6 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
             double dx = entity.Pos.X - view.Pose.X;
             double dz = entity.Pos.Z - view.Pose.Z;
             if (entity.Pos.Dimension != view.Pose.Dimension
-                || (isLocalPlayer && !view.RenderLocalPlayer)
                 || replay?.IsLiveEntitySuppressed(entity) == true
                 || replay?.ShouldRenderReplayEntity(entity.EntityId) == false
                 || (!entity.AllowOutsideLoadedRange
@@ -144,9 +143,7 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
             // for rendering or shadows. The latter can still contribute to
             // the offscreen shadow map even when outside the camera frustum.
             double dy = entity.Pos.InternalY - absoluteY;
-            double radius = Math.Max(
-                entity.FrustumSphereRadius,
-                Math.Abs(dy) < 1d ? 1d : entity.FrustumSphereRadius);
+            double radius = DirectorOffscreenEntityBounds.GetFrustumRadius(entity, dy);
             bool inOffscreenFrustum = frustumCuller.SphereInFrustum(
                 entity.Pos.X,
                 entity.Pos.InternalY,
@@ -171,11 +168,10 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
                 : ResolveAnimationManager(entity);
             IAnimator? sourceAnimator = animationManager?.Animator;
             IHeadController? sourceHeadController = animationManager?.HeadController;
-            ClientPlayer? remoteClientPlayer = !isLocalPlayer && entity is EntityPlayer player
+            ClientPlayer? clientPlayer = entity is EntityPlayer player
                 ? player.Player as ClientPlayer
                 : null;
-            EnumCameraMode? previousRemoteCameraOverride =
-                remoteClientPlayer?.OverrideCameraMode;
+            EnumCameraMode? previousCameraOverride = clientPlayer?.OverrideCameraMode;
             EntityState? state = null;
             bool animatorSwapped = false;
 
@@ -243,9 +239,13 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
                         safeDeltaTime);
                 }
 
-                if (remoteClientPlayer is not null)
+                if (clientPlayer is not null)
                 {
-                    remoteClientPlayer.OverrideCameraMode = EnumCameraMode.ThirdPerson;
+                    // Carry On suppresses carried hand and back attachments
+                    // while its owner is in first person. A third-person
+                    // override exists only inside this offscreen view so the
+                    // attachments use the same pose and render consistently.
+                    clientPlayer.OverrideCameraMode = EnumCameraMode.ThirdPerson;
                 }
 
                 bool resetAfterGap = state.LastRendererAdvancedFrame == long.MinValue
@@ -287,8 +287,8 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
                     sourceAnimator,
                     sourceHeadController,
                     animatorSwapped,
-                    remoteClientPlayer,
-                    previousRemoteCameraOverride));
+                    clientPlayer,
+                    previousCameraOverride));
             }
             catch (Exception exception)
             {
@@ -302,8 +302,8 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
                     sourceAnimator,
                     sourceHeadController,
                     animatorSwapped,
-                    remoteClientPlayer,
-                    previousRemoteCameraOverride);
+                    clientPlayer,
+                    previousCameraOverride);
                 LogFailureOnce(entity, renderer, exception);
             }
         }
@@ -683,12 +683,12 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
         IAnimator? sourceAnimator,
         IHeadController? sourceHeadController,
         bool animatorSwapped,
-        ClientPlayer? remoteClientPlayer,
-        EnumCameraMode? previousRemoteCameraOverride)
+        ClientPlayer? clientPlayer,
+        EnumCameraMode? previousCameraOverride)
     {
-        if (remoteClientPlayer is not null)
+        if (clientPlayer is not null)
         {
-            remoteClientPlayer.OverrideCameraMode = previousRemoteCameraOverride;
+            clientPlayer.OverrideCameraMode = previousCameraOverride;
         }
         if (animatorSwapped && animationManager is not null)
         {
@@ -848,8 +848,8 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
         private readonly IAnimator? sourceAnimator;
         private readonly IHeadController? sourceHeadController;
         private readonly bool animatorSwapped;
-        private readonly ClientPlayer? remoteClientPlayer;
-        private readonly EnumCameraMode? previousRemoteCameraOverride;
+        private readonly ClientPlayer? clientPlayer;
+        private readonly EnumCameraMode? previousCameraOverride;
 
         internal ViewBinding(
             EntityRenderer renderer,
@@ -861,8 +861,8 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
             IAnimator? sourceAnimator,
             IHeadController? sourceHeadController,
             bool animatorSwapped,
-            ClientPlayer? remoteClientPlayer,
-            EnumCameraMode? previousRemoteCameraOverride)
+            ClientPlayer? clientPlayer,
+            EnumCameraMode? previousCameraOverride)
         {
             this.renderer = renderer;
             this.entity = entity;
@@ -873,8 +873,8 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
             this.sourceAnimator = sourceAnimator;
             this.sourceHeadController = sourceHeadController;
             this.animatorSwapped = animatorSwapped;
-            this.remoteClientPlayer = remoteClientPlayer;
-            this.previousRemoteCameraOverride = previousRemoteCameraOverride;
+            this.clientPlayer = clientPlayer;
+            this.previousCameraOverride = previousCameraOverride;
         }
 
         internal void Restore()
@@ -888,8 +888,8 @@ internal sealed class DirectorOffscreenEntityAnimationScheduler : IDisposable
                 sourceAnimator,
                 sourceHeadController,
                 animatorSwapped,
-                remoteClientPlayer,
-                previousRemoteCameraOverride);
+                clientPlayer,
+                previousCameraOverride);
     }
 
     private sealed class ViewScope : IDisposable

@@ -896,6 +896,16 @@ internal sealed class DirectorImGuiForm
     }
     public void Color(string label, string value, Action<string> changed) => Text(label, value, changed);
     public void Time(string label, TimeSpan value, Action<TimeSpan> changed, bool includeSeconds = false) => Text(label, value.ToString(), text => { if (TimeSpan.TryParse(text, out var parsed)) changed(parsed); });
+    // A timeline endpoint may be the end of the day. Keep it distinct
+    // from midnight at the start, even after reopening the keyframe.
+    public void ReplayKeyTime(string label, int ticks, Action<int> changed)
+        => Text(label, ticks == 24000 ? "24:00" : DirectorTimeText.FormatTicks(ticks), text =>
+        {
+            if (text.Trim() is "24:00" or "24:00:00") changed(24000);
+            else if (DirectorTimeText.TryParseTicks(text, out int time)) changed(time);
+            else if (TimeSpan.TryParseExact(text.Trim(), @"hh\:mm\:ss", CultureInfo.InvariantCulture, out var span))
+                changed((int)Math.Round(span.TotalHours * 1000));
+        });
     public void Check(string label, bool value, Action<bool> changed, bool enabled = true)
     {
         bool state = value;

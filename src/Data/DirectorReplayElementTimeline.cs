@@ -589,6 +589,26 @@ public static class DirectorReplayElementTimeline
         double u)
     {
         DirectorReplayElementKeyframe result = left.DeepClone();
+        if (left.TrackType == DirectorReplayElementTrackType.Weather)
+        {
+            // Flags and weather presets switch at the key. Disabled overrides
+            // and end markers have no calendar values to interpolate towards.
+            if (right.EndsElement || result.VisualSettings?.Environment is not { } environment
+                || right.VisualSettings?.Environment is not { } target) return result;
+            if (environment.OverrideTime && target.OverrideTime)
+                environment.TimeOfDayTick = (int)Math.Round(SampleChannel(
+                    previous is { EndsElement: false, VisualSettings.Environment.OverrideTime: true } ? previous : null,
+                    left, right,
+                    next is { EndsElement: false, VisualSettings.Environment.OverrideTime: true } ? next : null,
+                    u, static frame => frame.VisualSettings!.Environment.TimeOfDayTick, 24000d));
+            if (environment.OverrideSeason && target.OverrideSeason)
+                environment.Season = (float)SampleChannel(
+                    previous is { EndsElement: false, VisualSettings.Environment.OverrideSeason: true } ? previous : null,
+                    left, right,
+                    next is { EndsElement: false, VisualSettings.Environment.OverrideSeason: true } ? next : null,
+                    u, static frame => frame.VisualSettings!.Environment.Season, 1d);
+            return result;
+        }
         result.X = SampleChannel(previous, left, right, next, u, frame => frame.X);
         result.Y = SampleChannel(previous, left, right, next, u, frame => frame.Y);
         result.Z = SampleChannel(previous, left, right, next, u, frame => frame.Z);
@@ -681,6 +701,8 @@ public static class DirectorReplayElementTimeline
         }
         if (!double.IsFinite(value)) value = double.IsFinite(a) ? a : 0d;
         if (period <= 0d) return value;
+        // Keep an explicit end-of-year/day value on a flat segment.
+        if (period is 1d or 24000d && value == period && a == period) return period;
         value = ((value % period) + period) % period;
         return period == 360d && value > 180d ? value - period : value;
     }
@@ -700,5 +722,13 @@ public static class DirectorReplayElementTimeline
     }
 
     private static double ChannelDelta(double delta, double period)
-        => period > 0d ? delta - period * Math.Floor(delta / period + 0.5d) : delta;
+    {
+        if (period <= 0d) return delta;
+        // Calendar endpoints can explicitly span a full day/year. At a
+        // half-cycle keep the chosen direction (06:00 to 18:00 goes via noon).
+        if (period is 1d or 24000d
+            && (Math.Abs(delta) == period || Math.Abs(Math.Abs(delta) - period / 2d) <= period * 1e-7))
+            return delta;
+        return delta - period * Math.Floor(delta / period + 0.5d);
+    }
 }

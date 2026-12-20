@@ -241,8 +241,8 @@ internal static class ReplayRemoteChunkPriorityPatch
         // the same chunk. The older mesh then wins last and can leave an
         // animated cabinet with neither its static nor dynamic doors visible.
         // Keep replay state handoffs on the normal queue, whose per-chunk merge
-        // preserves latest-wins ordering, and reserve priority promotion for
-        // initial remote chunk availability.
+        // preserves latest-wins ordering. Forward block swaps may be promoted
+        // after commit when the stale-mesh revision guard is installed.
         if (advanceRevision)
         {
             ReplayChunkTessellationRevisionPatch.BeginRedraw(

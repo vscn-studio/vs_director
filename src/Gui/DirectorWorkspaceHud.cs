@@ -16056,7 +16056,9 @@ internal sealed partial class DirectorWorkspaceHud : GuiDialog
         if (DirectorReplayVisualElements.IsVisual(trackType))
         {
             keyframe.VisualSettings = DirectorReplayVisualElements.Evaluate(CurrentReplayViewportTimeline(), time);
-            keyframe.InterpolationToNext = DirectorReplayElementInterpolation.Hold;
+            keyframe.InterpolationToNext = trackType == DirectorReplayElementTrackType.Weather
+                ? DirectorReplayElementInterpolation.Linear
+                : DirectorReplayElementInterpolation.Hold;
         }
         if (trackType == DirectorReplayElementTrackType.TrackEntity)
         {
@@ -16121,9 +16123,9 @@ internal sealed partial class DirectorWorkspaceHud : GuiDialog
         }
         else if (trackType == DirectorReplayElementTrackType.TimeOfDay)
         {
-            double hoursPerDay = Math.Max(1d, capi.World.Calendar.HoursPerDay);
-            keyframe.TimeOfDayTick = (int)Math.Round(
-                (capi.World.Calendar.TotalHours % hoursPerDay) / hoursPerDay * 24000d);
+            // TotalDays includes the replay's visual offset. TotalHours is live server time.
+            double visualDays = capi.World.Calendar.TotalDays;
+            keyframe.TimeOfDayTick = (int)Math.Round((visualDays - Math.Floor(visualDays)) * 24000d);
         }
         else if (trackType == DirectorReplayElementTrackType.Speed)
         {

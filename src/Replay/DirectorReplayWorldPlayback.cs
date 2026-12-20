@@ -117,6 +117,8 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
     private readonly Queue<BlockKey> pendingEventBlockEntityKeys = new();
     private readonly Queue<ChunkRedraw> pendingChunkRedraws = new();
     private readonly HashSet<ChunkRedraw> pendingChunkRedrawSet = new();
+    private readonly HashSet<ChunkRedraw> structuralRedraws = new();
+    private readonly HashSet<ChunkRedraw> eventBlockRedraws = new();
     // Network callbacks may arrive off-thread. Keep immutable coordinates and
     // merge them until the client thread can snapshot the live world safely.
     private readonly object liveRealityObservationSync = new();
@@ -946,7 +948,8 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
                 bulk = capi.World.GetBlockAccessorBulkUpdate(synchronize: false, relight: true);
                 bulk.ReadFromStagedByDefault = true;
             }
-            staged += StageBlockPair(bulk, position, change.SolidBlockId, change.FluidBlockId);
+            staged += StageBlockPair(bulk, position, change.SolidBlockId, change.FluidBlockId,
+                promote: !synchronizing && !indexed && !deferred);
             if (staged >= CommitBatchSize)
             {
                 bulk.Commit();
@@ -1151,7 +1154,8 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
         IBulkBlockAccessor bulk,
         BlockPos position,
         int requestedSolid,
-        int requestedFluid)
+        int requestedFluid,
+        bool promote = false)
     {
         int currentSolid = bulk.GetBlock(position, BlockLayersAccess.Solid).BlockId;
         int currentFluid = bulk.GetBlock(position, BlockLayersAccess.Fluid).BlockId;
@@ -1178,7 +1182,7 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
             count++;
         }
 
-        QueueChunkRedraw(position);
+        QueueChunkRedraw(position, promote: promote);
 
         return count;
     }
@@ -1417,18 +1421,11 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
                     position.Z >> 5,
                     animationRetessellated);
             }
-            // Existing block entities are responsible for requesting a redraw
-            // when their visual state changes (for example, a beehive only
-            // changes its mesh when Harvestable flips). Rebuilding the whole
-            // chunk for every serialized timer/counter update is prohibitively
-            // expensive during a replay event burst. New/replaced entities do
-            // need one explicit mesh invalidation. Active animations are
-            // promoted separately so detached-camera transitions do not wait
-            // behind terrain near the real player.
+            // A timer or inventory packet still needs a redraw, but advancing
+            // the mesh revision for every packet can discard an in-flight
+            // harvest mesh or a door's animation handoff indefinitely.
             if (replaced || forceRedraw)
-            {
-                QueueChunkRedraw(position);
-            }
+                QueueChunkRedraw(position, structural: replaced);
         }
     }
 
@@ -1465,14 +1462,22 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
         replayBlockEntities.Remove(blockEntity);
     }
 
-    private void QueueChunkRedraw(BlockPos position)
-    {
-        int internalChunkY = (position.Y >> 5)
-            + position.dimension * GlobalConstants.DimensionSizeInChunks;
-        ChunkRedraw redraw = new(
-            position.X >> 5,
-            internalChunkY,
+    private static ChunkRedraw RedrawFor(BlockPos position)
+        => new(position.X >> 5, (position.Y >> 5) + position.dimension * GlobalConstants.DimensionSizeInChunks,
             position.Z >> 5);
+
+    private void QueueChunkRedraw(BlockPos position, bool structural = true, bool promote = false)
+    {
+        var redraw = RedrawFor(position);
+        if (eventBlockRedraws.Contains(redraw)) return;
+        if (promote && ReplayChunkTessellationRevisionPatch.Targets.Count > 0
+            && eventBlockRedraws.Count < MaxChunkRedrawsPerAdvance
+            && !pendingChunkRedrawSet.Contains(redraw))
+        {
+            eventBlockRedraws.Add(redraw);
+            return;
+        }
+        if (structural) structuralRedraws.Add(redraw);
         if (pendingChunkRedrawSet.Add(redraw))
         {
             pendingChunkRedraws.Enqueue(redraw);
@@ -1882,13 +1887,32 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
 
     private void AdvancePendingChunkRedraws(int maximum, Stopwatch stopwatch)
     {
+        // Submit visible block swaps after the bulk commit, ahead of passive
+        // block-entity refreshes. Limit promotions even during event bursts.
         int remaining = Math.Max(0, maximum);
-        while (remaining-- > 0
-            && pendingChunkRedraws.Count > 0
-            && HasBaselineTime(stopwatch))
+        foreach (var redraw in eventBlockRedraws)
+        {
+            try
+            {
+                ReplayRemoteChunkPriorityPatch.PrioritizeExistingChunk(
+                    game.WorldMap, redraw.ChunkX, redraw.ChunkY, redraw.ChunkZ);
+                remaining--;
+            }
+            catch
+            {
+                // Fall back to ordered submission if the priority queue is unavailable.
+                structuralRedraws.Add(redraw);
+                if (pendingChunkRedrawSet.Add(redraw)) pendingChunkRedraws.Enqueue(redraw);
+            }
+        }
+        eventBlockRedraws.Clear();
+        while (remaining > 0 && pendingChunkRedraws.Count > 0
+            && (remaining == maximum || HasBaselineTime(stopwatch)))
         {
             ChunkRedraw redraw = pendingChunkRedraws.Dequeue();
             pendingChunkRedrawSet.Remove(redraw);
+            remaining--;
+            bool structural = structuralRedraws.Remove(redraw);
             try
             {
                 ReplayRemoteChunkPriorityPatch.RetessellateExistingChunkInOrder(
@@ -1896,7 +1920,8 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
                     redraw.ChunkX,
                     redraw.ChunkY,
                     redraw.ChunkZ,
-                    onRetessellated: null);
+                    onRetessellated: null,
+                    advanceRevision: structural);
             }
             catch
             {
@@ -1928,6 +1953,8 @@ internal sealed class DirectorReplayWorldPlayback : IDisposable
             }
         }
         pendingChunkRedrawSet.Clear();
+        structuralRedraws.Clear();
+        eventBlockRedraws.Clear();
     }
 
     private bool ValidBlockId(int blockId)

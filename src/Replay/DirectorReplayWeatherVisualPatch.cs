@@ -154,6 +154,7 @@ internal static class DirectorReplayWeatherVisualPatch
 
         try
         {
+            DirectorReplayVisualEnvironmentController.CaptureNativeAmbient(ambient);
             DirectorReplayVisualRuntime.ApplyAmbientOverrides(ambient);
         }
         catch

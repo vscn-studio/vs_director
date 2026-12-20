@@ -1034,7 +1034,8 @@ public sealed partial class DirectorReplayViewportTimeline
         if (DirectorReplayVisualElements.IsVisual(result.TrackType))
         {
             result.VisualSettings = DirectorReplayVisualSettings.Normalize(result.VisualSettings);
-            result.InterpolationToNext = DirectorReplayElementInterpolation.Hold;
+            if (result.TrackType != DirectorReplayElementTrackType.Weather)
+                result.InterpolationToNext = DirectorReplayElementInterpolation.Hold;
         }
         result.TimeSeconds = NormalizeTime(result.TimeSeconds, duration);
         result.InterpolationToNext = Enum.IsDefined(result.InterpolationToNext)

@@ -45,6 +45,8 @@ public static class DirectorReplayActorSchedulingPolicy
     public const long DedicatedMaximumWarmupRetryDelayFrames = 30L;
     public const double DedicatedWarmupWorkBudgetMilliseconds = 2d;
 
+    public const int UnlimitedActors = 0;
+
     private const double NearDistanceSquared = 16d * 16d;
     private const double MediumDistanceSquared = 32d * 32d;
 
@@ -54,6 +56,7 @@ public static class DirectorReplayActorSchedulingPolicy
     /// </summary>
     public static int ResolveTransientActorReserve(int maximumActors)
     {
+        if (maximumActors == UnlimitedActors) return 0;
         int maximum = Math.Clamp(maximumActors, 1, 2048);
         return maximum <= 1
             ? 0
@@ -71,6 +74,7 @@ public static class DirectorReplayActorSchedulingPolicy
         int maximumActors,
         bool canUseTransientReserve)
     {
+        if (maximumActors == UnlimitedActors) return true;
         int maximum = Math.Clamp(maximumActors, 1, 2048);
         int total = activeActorKeys.Count;
         if (total >= maximum) return false;
@@ -104,6 +108,7 @@ public static class DirectorReplayActorSchedulingPolicy
         int maximumActors,
         bool canUseTransientReserve)
     {
+        if (maximumActors == UnlimitedActors) return true;
         int maximum = Math.Clamp(maximumActors, 1, 2048);
         int total = Math.Max(0, existingActors);
         if (total >= maximum)

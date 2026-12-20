@@ -58,6 +58,7 @@ internal static class ReplayBlockEntityStateCapturePatch
 
     internal static bool TryPatch(Harmony harmony, ILogger logger)
     {
+        HashSet<MethodBase> targets = new();
         try
         {
             MethodInfo? statePrefix = AccessTools.Method(
@@ -121,13 +122,12 @@ internal static class ReplayBlockEntityStateCapturePatch
                 return false;
             }
 
-            HashSet<MethodBase> targets = new();
             MethodInfo markDirty = AccessTools.Method(
                 typeof(BlockEntity),
                 nameof(BlockEntity.MarkDirty),
                 new[] { typeof(bool), typeof(IPlayer) })
                 ?? throw new MissingMethodException(typeof(BlockEntity).FullName, nameof(BlockEntity.MarkDirty));
-            PatchStateBoundary(harmony, markDirty, statePrefix, statePostfix, targets);
+            PatchStateBoundary(harmony, markDirty, statePrefix, statePostfix, targets, logger);
 
             MethodInfo liveBlockEntityPacket = AccessTools.Method(
                 typeof(GeneralPacketHandler),
@@ -136,50 +136,10 @@ internal static class ReplayBlockEntityStateCapturePatch
                 ?? throw new MissingMethodException(
                     typeof(GeneralPacketHandler).FullName,
                     "HandleBlockEntities");
-            harmony.Patch(
-                liveBlockEntityPacket,
+            TryInstall(harmony, liveBlockEntityPacket, targets, logger,
                 prefix: new HarmonyMethod(livePacketPrefix) { priority = Priority.First },
                 postfix: new HarmonyMethod(livePacketPostfix) { priority = Priority.Last },
                 finalizer: new HarmonyMethod(livePacketFinalizer) { priority = Priority.Last });
-            targets.Add(liveBlockEntityPacket);
-
-            Type? serializedData = typeof(BlockEntity).Assembly.GetType("Vintagestory.API.Datastructures.SerializedData");
-            foreach (Type type in LoadedBlockEntityTypes())
-            {
-                PatchDeclaredStateBoundary(
-                    harmony,
-                    type,
-                    nameof(BlockEntity.FromTreeAttributes),
-                    new[] { typeof(ITreeAttribute), typeof(IWorldAccessor) },
-                    statePrefix,
-                    statePostfix,
-                    targets);
-                PatchDeclaredStateBoundary(
-                    harmony,
-                    type,
-                    nameof(BlockEntity.OnReceivedServerPacket),
-                    new[] { typeof(int), typeof(byte[]) },
-                    statePrefix,
-                    statePostfix,
-                    targets);
-
-                if (serializedData is not null)
-                    PatchDeclaredStateBoundary(harmony, type, nameof(BlockEntity.OnReceivedServerPacket),
-                        [typeof(int), serializedData], statePrefix, statePostfix, targets);
-
-                MethodInfo? initialize = type.GetMethod(
-                    nameof(BlockEntity.Initialize),
-                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
-                    binder: null,
-                    new[] { typeof(ICoreAPI) },
-                    modifiers: null);
-                if (initialize is not null && !initialize.IsAbstract && targets.Add(initialize))
-                {
-                    harmony.Patch(
-                        initialize,
-                        postfix: new HarmonyMethod(initializePostfix) { priority = Priority.Last });
-                }
-            }
 
             Type? animationUtilType = AccessTools.TypeByName(BlockEntityAnimationUtilTypeName);
             ConstructorInfo? animationConstructor = animationUtilType?.GetConstructor(
@@ -204,20 +164,14 @@ internal static class ReplayBlockEntityStateCapturePatch
                     ".ctor");
             }
 
-            harmony.Patch(
-                animationConstructor,
+            TryInstall(harmony, animationConstructor, targets, logger,
                 postfix: new HarmonyMethod(animationCreatedPostfix) { priority = Priority.Last });
-            targets.Add(animationConstructor);
-            harmony.Patch(
-                animationStart,
+            TryInstall(harmony, animationStart, targets, logger,
                 prefix: new HarmonyMethod(animationStartPrefix) { priority = Priority.First },
                 postfix: new HarmonyMethod(animationStartPostfix) { priority = Priority.Last });
-            targets.Add(animationStart);
-            harmony.Patch(
-                animationStop,
+            TryInstall(harmony, animationStop, targets, logger,
                 prefix: new HarmonyMethod(animationStopPrefix) { priority = Priority.First },
                 postfix: new HarmonyMethod(animationStopPostfix) { priority = Priority.Last });
-            targets.Add(animationStop);
 
             MethodInfo? animationStateChange = AccessTools.Method(
                 animationUtilType,
@@ -229,13 +183,11 @@ internal static class ReplayBlockEntityStateCapturePatch
                     BlockEntityAnimationUtilTypeName,
                     "OnAnimationsStateChange");
             }
-            harmony.Patch(
-                animationStateChange,
+            TryInstall(harmony, animationStateChange, targets, logger,
                 prefix: new HarmonyMethod(animationStateChangePrefix)
                 {
                     priority = Priority.First
                 });
-            targets.Add(animationStateChange);
 
             Type? doorType = AccessTools.TypeByName(DoorBehaviorTypeName);
             MethodInfo? toggleDoor = doorType is null
@@ -248,20 +200,50 @@ internal static class ReplayBlockEntityStateCapturePatch
             {
                 leftDoorProperty = AccessTools.Property(doorType, "LeftDoor");
                 rightDoorProperty = AccessTools.Property(doorType, "RightDoor");
-                harmony.Patch(
-                    toggleDoor,
+                TryInstall(harmony, toggleDoor, targets, logger,
                     prefix: new HarmonyMethod(doorPrefix) { priority = Priority.First },
                     postfix: new HarmonyMethod(doorPostfix) { priority = Priority.Last });
-                targets.Add(toggleDoor);
+            }
+
+            Type? serializedData = typeof(BlockEntity).Assembly.GetType("Vintagestory.API.Datastructures.SerializedData");
+            foreach (Type type in LoadedBlockEntityTypes())
+            {
+                try
+                {
+                    PatchDeclaredStateBoundary(harmony, type, nameof(BlockEntity.FromTreeAttributes),
+                        [typeof(ITreeAttribute), typeof(IWorldAccessor)], statePrefix, statePostfix, targets, logger);
+                    PatchDeclaredStateBoundary(harmony, type, nameof(BlockEntity.OnReceivedServerPacket),
+                        [typeof(int), typeof(byte[])], statePrefix, statePostfix, targets, logger);
+                    if (serializedData is not null)
+                        PatchDeclaredStateBoundary(harmony, type, nameof(BlockEntity.OnReceivedServerPacket),
+                            [typeof(int), serializedData], statePrefix, statePostfix, targets, logger);
+
+                    MethodInfo? initialize = type.GetMethod(
+                        nameof(BlockEntity.Initialize),
+                        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
+                        binder: null,
+                        new[] { typeof(ICoreAPI) },
+                        modifiers: null);
+                    if (initialize is not null && !initialize.IsAbstract)
+                    {
+                        TryInstall(harmony, initialize, targets, logger,
+                            postfix: new HarmonyMethod(initializePostfix) { priority = Priority.Last });
+                    }
+                }
+                catch (Exception exception)
+                {
+                    logger.Warning("VS Director: could not inspect replay hooks for {0}: {1}",
+                        type.FullName, exception.GetBaseException().Message);
+                }
             }
 
             Targets = targets.OrderBy(MethodDisplayName, StringComparer.Ordinal).ToArray();
-            return true;
+            return targets.Count > 0;
         }
         catch (Exception exception)
         {
             logger.Warning("VS Director: replay block-entity state capture patch failed: {0}", exception.Message);
-            Targets = Array.Empty<MethodBase>();
+            Targets = targets.OrderBy(MethodDisplayName, StringComparer.Ordinal).ToArray();
             return false;
         }
     }
@@ -333,7 +315,8 @@ internal static class ReplayBlockEntityStateCapturePatch
         Type[] parameterTypes,
         MethodInfo prefix,
         MethodInfo postfix,
-        HashSet<MethodBase> targets)
+        HashSet<MethodBase> targets,
+        ILogger logger)
     {
         MethodInfo? method = type.GetMethod(
             methodName,
@@ -343,7 +326,7 @@ internal static class ReplayBlockEntityStateCapturePatch
             modifiers: null);
         if (method is not null && !method.IsAbstract)
         {
-            PatchStateBoundary(harmony, method, prefix, postfix, targets);
+            PatchStateBoundary(harmony, method, prefix, postfix, targets, logger);
         }
     }
 
@@ -352,17 +335,30 @@ internal static class ReplayBlockEntityStateCapturePatch
         MethodInfo method,
         MethodInfo prefix,
         MethodInfo postfix,
-        HashSet<MethodBase> targets)
+        HashSet<MethodBase> targets,
+        ILogger logger)
     {
-        if (!targets.Add(method))
-        {
-            return;
-        }
-
-        harmony.Patch(
-            method,
+        TryInstall(harmony, method, targets, logger,
             prefix: new HarmonyMethod(prefix) { priority = Priority.First },
             postfix: new HarmonyMethod(postfix) { priority = Priority.Last });
+    }
+
+    // One unsupported mod override must not prevent the remaining state hooks,
+    // especially the static mesh / animated renderer handoff, from installing.
+    private static void TryInstall(Harmony harmony, MethodBase method, HashSet<MethodBase> targets,
+        ILogger logger, HarmonyMethod? prefix = null, HarmonyMethod? postfix = null, HarmonyMethod? finalizer = null)
+    {
+        if (targets.Contains(method) || method.ContainsGenericParameters) return;
+        try
+        {
+            harmony.Patch(method, prefix: prefix, postfix: postfix, finalizer: finalizer);
+            targets.Add(method);
+        }
+        catch (Exception exception)
+        {
+            logger.Warning("VS Director: skipped replay hook {0} ({1}): {2}",
+                MethodDisplayName(method), method.Module.Assembly.GetName().Name, exception.GetBaseException().Message);
+        }
     }
 
     private static void StatePrefix(

@@ -20,6 +20,21 @@ using VSDirector.Networking;
 using ProtoBuf;
 
 const string harmonyId = "vscn.vsdirector.patch-probe";
+if (args.FirstOrDefault() == "--replay-calendar")
+{
+    DirectorReplayCalendarChecks.Run(args.ElementAtOrDefault(1));
+    return 0;
+}
+if (args.FirstOrDefault() == "--offscreen-entities")
+{
+    DirectorOffscreenEntityBoundsChecks.Run();
+    return 0;
+}
+if (args.FirstOrDefault() == "--replay-fidelity")
+{
+    DirectorReplayFidelityChecks.Run(args.ElementAtOrDefault(1));
+    return 0;
+}
 if (args.Contains("--replay-capture"))
 {
     DirectorReplayCaptureChecks.Run();

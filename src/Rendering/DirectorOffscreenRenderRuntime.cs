@@ -1,3 +1,4 @@
+using System.Reflection;
 using HarmonyLib;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
@@ -91,13 +92,46 @@ internal static class DirectorOffscreenPlayerAnimationManagerPatch
             return;
         }
 
-        bool isLocalPlayer = ReferenceEquals(
-            __instance,
-            (__instance.Api as ICoreClientAPI)?.World.Player.Entity);
-        if (!isLocalPlayer || view.RenderLocalPlayer)
+        // Offscreen event renderers such as Carry On resolve attachment-point
+        // poses through EntityPlayer.AnimManager even when the player body is
+        // intentionally hidden. Keep their mounts bound to the prepared
+        // third-person animator for every offscreen player.
+        __result = __instance.TpAnimManager;
+    }
+}
+
+// Vanilla positions a mountable entity relative to the local rider when the
+// rider is seated on it. That optimization assumes the main camera follows the
+// mount. An independent offscreen camera needs the entity's world position
+// relative to its own eye instead, or the mount is drawn at the camera origin.
+[HarmonyPatch(typeof(EntityShapeRenderer), "loadModelMatrix")]
+internal static class DirectorOffscreenMountModelMatrixPatch
+{
+    private static readonly FieldInfo? MountableField = AccessTools.Field(
+        typeof(EntityShapeRenderer),
+        "ims");
+
+    [HarmonyPrefix]
+    private static void Prefix(EntityShapeRenderer __instance, out object? __state)
+    {
+        __state = DirectorOffscreenRenderRuntime.IsRendering ? MountableField?.GetValue(__instance) : null;
+        if (__state is not null)
         {
-            __result = __instance.TpAnimManager;
+            MountableField!.SetValue(__instance, null);
         }
+    }
+
+    [HarmonyFinalizer]
+    private static Exception? Finalizer(
+        EntityShapeRenderer __instance,
+        object? __state,
+        Exception? __exception)
+    {
+        if (__state is not null)
+        {
+            MountableField?.SetValue(__instance, __state);
+        }
+        return __exception;
     }
 }
 

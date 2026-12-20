@@ -175,6 +175,9 @@ internal sealed class DirectorCameraController : IDisposable
 
     public CameraPreset? CurrentPose => (preparedCameraPose ?? activeCamera)?.DeepClone();
 
+    internal (double X, double Y, double Z, int Dimension)? CapturePosition
+        => (preparedCameraPose ?? activeCamera) is { } pose ? (pose.X, pose.Y, pose.Z, pose.Dimension) : null;
+
     internal bool IsLocalPlayerEntity(Entity entity)
         => ReferenceEquals(game.EntityPlayer, entity);
 

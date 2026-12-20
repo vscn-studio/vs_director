@@ -27,6 +27,13 @@ internal sealed partial class DirectorWorkspaceHud
         else
         {
             form.Check(ImGuiLabel("replay-element-ends"), frame.EndsElement, value => frame.EndsElement = value);
+            if (frame.TrackType == DirectorReplayElementTrackType.Weather)
+            {
+                form.Enum(ImGuiLabel("replay-calendar-interpolation"), frame.InterpolationToNext,
+                    mode => frame.InterpolationToNext = mode,
+                    mode => ImGuiLabel((mode is DirectorReplayElementInterpolation.Hold or DirectorReplayElementInterpolation.Linear
+                        ? "replay-speed-interpolation-" : "replay-element-interpolation-") + ToKebabCase(mode.ToString())));
+            }
             string section = frame.TrackType switch
             {
                 DirectorReplayElementTrackType.Weather => "environment",
@@ -44,8 +51,7 @@ internal sealed partial class DirectorWorkspaceHud
                         descriptor.ValueProperty.SetValue(descriptor.GroupProperty.GetValue(visuals), converted);
                 }
                 if (descriptor.Editor == ReplayVisualEditor.Time)
-                    form.Time(label, TimeSpan.FromMinutes(Math.Round(Convert.ToInt32(value) * 1440d / 24000) % 1440),
-                        v => Set((int)Math.Round(v.TotalMinutes * 24000 / 1440)));
+                    form.ReplayKeyTime(label, Convert.ToInt32(value), v => Set(v));
                 else if (descriptor.Editor == ReplayVisualEditor.Color) form.Color(label, (string?)value ?? "#FFFFFF", v => Set(v));
                 else if (descriptor.Range is { } range)
                     form.Slider(label, Convert.ToDouble(value, CultureInfo.InvariantCulture), range.MinimumValue,
@@ -63,7 +69,8 @@ internal sealed partial class DirectorWorkspaceHud
             var timeline = owner.ReplayViewportTimeline;
             int index = timeline.ElementKeyframes.FindIndex(item => item.Id == frame.Id);
             if (index < 0) return true;
-            frame.InterpolationToNext = DirectorReplayElementInterpolation.Hold;
+            if (frame.TrackType != DirectorReplayElementTrackType.Weather)
+                frame.InterpolationToNext = DirectorReplayElementInterpolation.Hold;
             timeline.ElementKeyframes[index] = frame;
             if (CommitReplayViewportTimeline(timeline))
             {

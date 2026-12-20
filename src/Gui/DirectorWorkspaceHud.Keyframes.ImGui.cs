@@ -309,8 +309,7 @@ internal sealed partial class DirectorWorkspaceHud
             var range = ReplayPropertyRangeFor("replayElement" + UpperFirst(field));
             void Set(double v) => replayElementFieldValues[field] = DirectorNumberFormatting.Format(v);
             if (range?.TimeInput == true)
-                form.Time(label, TimeSpan.FromMinutes(Math.Round(ReplayElementNumber(field) * 1440 / 24000) % 1440),
-                    v => Set(Math.Round(v.TotalMinutes * 24000 / 1440)));
+                form.ReplayKeyTime(label, (int)Math.Round(ReplayElementNumber(field)), v => Set(v));
             else if (range is not null) form.Slider(label, ReplayElementNumber(field), range.MinimumValue, range.MaximumValue, range.Step / range.Scale, Set);
             else form.Number(label, ReplayElementNumber(field), Set);
         }

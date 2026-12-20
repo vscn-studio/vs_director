@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using HarmonyLib;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.Common.Entities;
@@ -173,6 +174,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
     private readonly object particleCaptureSync = new();
     private object? visualCalendar;
     private MethodInfo? visualCalendarUpdateMethod;
+    private FieldInfo? visualCalendarTransitionDaysLastField;
     private bool visualCalendarRefreshFailureLogged;
     private readonly Dictionary<double, HashSet<DirectorReplayParticleEvent>> capturedParticles = new();
     private double recordingElapsedSeconds;
@@ -4518,13 +4520,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
                 active.WorldPlayback?.Dispose();
                 DisposeReplayWorldOwnedSounds(active);
                 RestoreSuppressedLiveSpatialSounds(active);
-                game.timelapse = active.SavedTimelapseStep;
-                game.timelapsedCurrent = active.SavedTimelapseCurrent;
-                game.timelapseEnd = active.SavedTimelapseEnd;
-                capi.World.Calendar.Timelapse = active.SavedCalendarTimelapse;
-                capi.World.Calendar.CalendarSpeedMul = active.SavedCalendarSpeedMultiplier;
-                capi.World.Calendar.SeasonOverride = active.SavedSeasonOverride;
-                RefreshVisualCalendar();
+                RestoreClock(active);
                 if (!dedicatedWasActive)
                 {
                     ClearReplayParticles();
@@ -5879,7 +5875,9 @@ internal sealed partial class DirectorReplayManager : IDisposable
         for (int index = 0; index < captureCount; index++)
         {
             Entity entity = captureCandidates[index].Entity;
-            DirectorReplayActorTrack? track = EnsureActor(entity, timeSeconds);
+            // Allocate against this frame's winners. Previously recorded actors
+            // can leave and re-enter the selection as the camera moves.
+            DirectorReplayActorTrack? track = EnsureActor(entity, timeSeconds, selectingFrame: true);
             if (track is null)
             {
                 continue;
@@ -5888,6 +5886,10 @@ internal sealed partial class DirectorReplayManager : IDisposable
             recordingNextVisibleActors.Add(track.ActorKey);
             if (!recordingVisibleActors.Contains(track.ActorKey))
             {
+                // A prop may have changed while it was outside the capture
+                // budget. Restore the new interval with its current state.
+                if (!IsReusableTransientCaptureEntity(entity))
+                    CaptureEntityState(entity, track, timeSeconds);
                 track.Lifetimes.Add(new DirectorReplayActorLifetime
                 {
                     StartSeconds = timeSeconds,
@@ -5977,7 +5979,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
             }
 
             DirectorReplayActorTrack? track = EnsureActor(entity!, timeSeconds);
-            if (track is not null)
+            if (track is not null && recordingVisibleActors.Contains(track.ActorKey))
             {
                 CaptureEntityState(entity!, track, timeSeconds);
             }
@@ -6110,7 +6112,7 @@ internal sealed partial class DirectorReplayManager : IDisposable
     private static bool IsReusableTransientCaptureEntity(Entity entity)
         => entity is EntityItem || IsFallingBlockEntity(entity);
 
-    private DirectorReplayActorTrack? EnsureActor(Entity entity, double timeSeconds)
+    private DirectorReplayActorTrack? EnsureActor(Entity entity, double timeSeconds, bool selectingFrame = false)
     {
         DirectorReplayDocument? active = recording;
         Dictionary<string, DirectorReplayActorTrack>? actors = recordingActors;
@@ -6123,6 +6125,9 @@ internal sealed partial class DirectorReplayManager : IDisposable
         string playerUid = workflowGhost
             ? string.Empty
             : entity is EntityPlayer player ? player.PlayerUID ?? string.Empty : string.Empty;
+        bool reusableTransient = IsReusableTransientCaptureEntity(entity);
+        bool canUseTransientReserve = workflowGhost || playerUid.Length > 0 || reusableTransient;
+
         string? baseActorKey = workflowGhost
             ? workflowActorKey!
             : playerUid.Length > 0 ? "player:" + playerUid : null;
@@ -6153,21 +6158,10 @@ internal sealed partial class DirectorReplayManager : IDisposable
             recordingEntityActors.Remove(entity.EntityId);
         }
 
-        bool reusableTransient = IsReusableTransientCaptureEntity(entity);
-        bool canUseTransientReserve = workflowGhost
-            || playerUid.Length > 0
-            || reusableTransient;
-        // The document accumulates history for the whole recording. Counting
-        // actors.Count here permanently stopped new creature capture after
-        // 192 historical tracks with the default 256-actor budget.
-        if (!DirectorReplayActorSchedulingPolicy.CanAllocateRecordingActor(
-            recordingVisibleActors,
-            recordingReusableActorTypes,
-            CaptureMaxActors,
-            canUseTransientReserve))
-        {
+        // Spawn callbacks and checkpoints run outside the frame selection.
+        if (!selectingFrame && !DirectorReplayActorSchedulingPolicy.CanAllocateRecordingActor(
+                recordingVisibleActors, recordingReusableActorTypes, CaptureMaxActors, canUseTransientReserve))
             return null;
-        }
 
         if (reusableTransient
             && TryReuseRecordingActor(entity, actors, out DirectorReplayActorTrack? reusableTrack)
@@ -6637,7 +6631,9 @@ internal sealed partial class DirectorReplayManager : IDisposable
             return;
         }
 
-        bool renderableAtDespawn = IsCaptureEntityEligible(entity);
+        // Losing a capture slot ends a visible interval. A later despawn
+        // must not stretch that interval over the unrecorded gap.
+        bool renderableAtDespawn = recordingVisibleActors.Contains(key) && IsCaptureEntityEligible(entity);
         double captureTime = Math.Max(recordingElapsedSeconds, captureClock.Seconds(game.InWorldEllapsedMs));
         if (renderableAtDespawn)
         {
@@ -7903,14 +7899,11 @@ internal sealed partial class DirectorReplayManager : IDisposable
                     }
                 }
             }
-            if (resetTimedEvents || active.VisualClockDirty || Math.Abs(active.TimeSeconds - previousTime) > TimeEpsilon
-                || VSDirector.Runtime.DirectorCreationRuntime.Current?.ActiveVisuals is not null
-                || active.Document.ViewportTimeline.Tracks.Any(t => t.TrackType == DirectorReplayElementTrackType.Weather))
-            {
-                ApplyClock(active, timelineTimeSeconds);
-                active.VisualClockDirty = false;
-            }
-            visualEnvironment.Apply(VSDirector.Runtime.DirectorCreationRuntime.Current?.ActiveVisuals ?? DirectorReplayVisualElements.Evaluate(active.Document.ViewportTimeline, timelineTimeSeconds));
+            var creationVisuals = DirectorCreationRuntime.Current?.ActiveVisuals;
+            var visuals = creationVisuals ?? DirectorReplayVisualElements.Evaluate(
+                active.Document.ViewportTimeline, timelineTimeSeconds);
+            ApplyClock(active, visuals.Environment, creationVisuals is null);
+            visualEnvironment.Apply(visuals);
             DirectorReplayVisualRuntime.ReplaySpeed = PlaybackSpeed;
             ActionFrameDecorator?.Invoke(active.TimeSeconds);
             CameraPreset? camera = controller.IsActive ? controller.CurrentPose : null;
@@ -8986,48 +8979,102 @@ internal sealed partial class DirectorReplayManager : IDisposable
         return null;
     }
 
-    private void ApplyClock(Playback active, double timelineTimeSeconds)
+    private void ApplyClock(Playback active, DirectorReplayEnvironmentVisuals environment, bool useTimeTrack)
     {
-        if (!DirectorReplayMath.TrySampleClock(
-            active.Document.ClockSamples,
-            active.TimeSeconds,
-            out DirectorReplayClockSample clock))
+        // Keep the sampled content clock fixed during pauses and freezes, but
+        // recompute its visual offset as the live server calendar advances.
+        if (active.VisualClockDirty || active.ClockSampleTime != active.TimeSeconds)
         {
+            active.ClockSampleTime = active.TimeSeconds;
+            active.VisualClockDirty = false;
+            active.ClockSample = DirectorReplayMath.TrySampleClock(
+                active.Document.ClockSamples, active.TimeSeconds, out var clock) ? clock : null;
+            var timeline = active.Document.ViewportTimeline;
+            active.TimeOfDayTick = timeline.Tracks.Any(t => t.TrackType == DirectorReplayElementTrackType.TimeOfDay)
+                && DirectorReplayElementTimeline.TrySample(timeline,
+                    DirectorReplayElementTrackType.TimeOfDay, active.TimeSeconds, out var timeOfDay)
+                ? timeOfDay.TimeOfDayTick : null;
+        }
+
+        int? tick = useTimeTrack ? active.TimeOfDayTick : null;
+        if (environment.OverrideTime) tick ??= environment.TimeOfDayTick;
+        var sample = active.ClockSample;
+        if (sample is null && tick is null && !environment.OverrideSeason)
+        {
+            RestoreClock(active);
             return;
         }
 
-        double hoursPerDay = Math.Max(1d, capi.World.Calendar.HoursPerDay);
-        bool sampledTime = DirectorReplayElementTimeline.TrySample(
-                active.Document.ViewportTimeline,
-                DirectorReplayElementTrackType.TimeOfDay,
-                active.TimeSeconds,
-                out DirectorReplayElementKeyframe timeOfDay);
-        var creationVisuals = VSDirector.Runtime.DirectorCreationRuntime.Current?.ActiveVisuals;
-        DirectorReplayEnvironmentVisuals environment = (creationVisuals ?? DirectorReplayVisualElements.Evaluate(active.Document.ViewportTimeline, timelineTimeSeconds)).Environment;
-        if (creationVisuals is not null) sampledTime = false;
-        if (sampledTime || environment.OverrideTime)
+        var calendar = capi.World.Calendar;
+        double hoursPerDay = Math.Max(1d, calendar.HoursPerDay);
+        double liveDays = calendar.TotalHours / hoursPerDay;
+        double days = sample is null ? liveDays + active.SavedCalendarTimelapse : sample.TotalHours / hoursPerDay;
+        double day = Math.Floor(days);
+        double fraction = tick is int time ? time / 24000d : days - day;
+        float? season = sample is null ? active.SavedSeasonOverride : sample.SeasonOverride;
+        if (environment.OverrideSeason)
         {
-            double dayStart = Math.Floor(clock.TotalHours / hoursPerDay) * hoursPerDay;
-            int tick = sampledTime ? timeOfDay.TimeOfDayTick : environment.TimeOfDayTick;
-            clock.TotalHours = dayStart + tick / 24000d * hoursPerDay;
+            // The foliage shader reads SeasonOverride, while solar elevation
+            // and day length use TotalDays. Move only the visual calendar date
+            // to the chosen local season, preserving the selected time of day.
+            season = environment.Season;
+            int year = calendar.DaysPerYear;
+            if (year > 0)
+            {
+                bool south = game.EntityPlayer?.Pos is { } pos
+                    && calendar.GetHemisphere(pos.AsBlockPos) == EnumHemisphere.South;
+                double phase = (environment.Season + (south ? .5d : 0d)) % 1d;
+                day = Math.Floor(day / year) * year + Math.Floor(phase * year);
+            }
         }
-        float visualOffsetDays = (float)((clock.TotalHours - capi.World.Calendar.TotalHours) / hoursPerDay);
+        float offset = (float)(day + fraction - liveDays);
+        bool changed = !active.ClockApplied || calendar.Timelapse != offset || calendar.SeasonOverride != season;
+        double previousVisualDays = liveDays + calendar.Timelapse;
+        bool visualTimeJump = Math.Abs(day + fraction - previousVisualDays) > 1d / 48d;
+        active.ClockApplied = true;
         game.timelapse = 0f;
-        game.timelapsedCurrent = visualOffsetDays;
+        game.timelapsedCurrent = offset;
         game.timelapseEnd = float.MaxValue;
-        capi.World.Calendar.Timelapse = visualOffsetDays;
-        capi.World.Calendar.CalendarSpeedMul = Math.Clamp(clock.CalendarSpeedMul, 0f, 1000f);
-        capi.World.Calendar.SeasonOverride = environment.OverrideSeason
-            ? environment.Season
-            : clock.SeasonOverride;
-        RefreshVisualCalendar();
+        calendar.Timelapse = offset;
+        if (sample is not null)
+        {
+            float speed = Math.Clamp(sample.CalendarSpeedMul, 0f, 1000f);
+            if (calendar.CalendarSpeedMul != speed) calendar.CalendarSpeedMul = speed;
+        }
+        calendar.SeasonOverride = season;
+        if (changed)
+        {
+            bool discontinuity = visualTimeJump
+                || active.AppliedTimeSeconds < 0d
+                || active.TimedEventSeekPending
+                || active.TimeSeconds + TimeEpsilon < active.AppliedTimeSeconds;
+            RefreshVisualCalendar(discontinuity);
+        }
     }
 
-    private void RefreshVisualCalendar()
+    private void RestoreClock(Playback active)
+    {
+        if (!active.ClockApplied) return;
+        active.ClockApplied = false;
+        game.timelapse = active.SavedTimelapseStep;
+        game.timelapsedCurrent = active.SavedTimelapseCurrent;
+        game.timelapseEnd = active.SavedTimelapseEnd;
+        var calendar = capi.World.Calendar;
+        calendar.Timelapse = active.SavedCalendarTimelapse;
+        if (active.ClockSample is not null) calendar.CalendarSpeedMul = active.SavedCalendarSpeedMultiplier;
+        calendar.SeasonOverride = active.SavedSeasonOverride;
+        RefreshVisualCalendar(resetSunsetSmoothing: true);
+    }
+
+    private void RefreshVisualCalendar(bool resetSunsetSmoothing = false)
     {
         // Sun/moon position, light strength, and shadow direction are cached
         // by ClientGameCalendar.Update(), unlike the night sky's TotalDays.
-        object calendar = capi.World.Calendar;
+        var calendar = capi.World.Calendar;
+        // The engine may have updated uniforms before the camera frame.
+        // A seek or an exported frame must see its own season immediately.
+        if (game.EntityPlayer?.Pos is { } pos && capi.Render?.ShaderUniforms is { } uniforms)
+            uniforms.SeasonRel = calendar.GetSeasonRel(pos.AsBlockPos);
         if (!ReferenceEquals(visualCalendar, calendar))
         {
             visualCalendar = calendar;
@@ -9037,6 +9084,9 @@ internal sealed partial class DirectorReplayManager : IDisposable
                 binder: null,
                 types: Type.EmptyTypes,
                 modifiers: null);
+            visualCalendarTransitionDaysLastField = AccessTools.Field(
+                calendar.GetType(),
+                "transitionDaysLast");
             visualCalendarRefreshFailureLogged = false;
         }
         if (visualCalendarUpdateMethod is null)
@@ -9050,7 +9100,27 @@ internal sealed partial class DirectorReplayManager : IDisposable
         }
         try
         {
+            if (resetSunsetSmoothing && visualCalendarTransitionDaysLastField is not null)
+            {
+                double totalDays = calendar.TotalHours / Math.Max(1f, calendar.HoursPerDay)
+                    + calendar.Timelapse;
+                // ClientGameCalendar eases sunset color from transitionDaysLast.
+                // A replay seek can jump backward, which clamps its easing
+                // factor to 1/24000 and leaves the previous sky tint behind.
+                // Start a full day before the target so the easing factor
+                // clamps to one, including after floating-point rounding.
+                visualCalendarTransitionDaysLastField.SetValue(
+                    calendar,
+                    ReplaySunsetSmoothingOrigin(totalDays));
+            }
             visualCalendarUpdateMethod.Invoke(calendar, null);
+            if (resetSunsetSmoothing)
+            {
+                // Update computes daylight before refreshing its sun-color
+                // cache. Recalculate once so the jumped-to date is internally
+                // consistent before the sky's opaque render stage.
+                visualCalendarUpdateMethod.Invoke(calendar, null);
+            }
         }
         catch (Exception exception)
         {
@@ -9063,6 +9133,9 @@ internal sealed partial class DirectorReplayManager : IDisposable
             }
         }
     }
+
+    internal static double ReplaySunsetSmoothingOrigin(double totalDays)
+        => totalDays + 1d / 48d - 1d;
 
     private static IReadOnlyList<DirectorReplayElementKeyframe> EnabledElementKeyframes(
         DirectorReplayViewportTimeline timeline)
@@ -11841,6 +11914,10 @@ internal sealed partial class DirectorReplayManager : IDisposable
         public double AppliedTimeSeconds { get; set; } = -1d;
 
         public bool VisualClockDirty { get; set; }
+        public bool ClockApplied { get; set; }
+        public double ClockSampleTime { get; set; } = double.NaN;
+        public DirectorReplayClockSample? ClockSample { get; set; }
+        public int? TimeOfDayTick { get; set; }
         public double PreparedTimeSeconds { get; set; } = -1d;
 
         public double PreparedCameraTimeSeconds { get; set; } = -1d;

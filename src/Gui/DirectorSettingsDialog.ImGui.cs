@@ -231,6 +231,8 @@ internal sealed partial class DirectorSettingsDialog
             }
         }
         if (valueTable) ImGui.EndTable();
+        if (name == nameof(DirectorConfig.ReplayMaxActors) && draft.ReplayMaxActors == 0)
+            ImGui.TextWrapped(Lang.Get("vsdirector:settings-max-actors-help"));
         ImGui.PopID();
     }
 

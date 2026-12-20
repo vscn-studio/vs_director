@@ -127,6 +127,7 @@ public sealed class DirectorConfig
 
     public double ReplaySampleRate { get; set; } = 30d;
 
+    // Zero opts into capturing every eligible entity loaded by the client.
     public int ReplayMaxActors { get; set; } = 256;
 
     public bool ReplayIncludeNonCreatures { get; set; } = true;
@@ -215,7 +216,7 @@ public sealed class DirectorConfig
             ? ReplayCompression
             : Data.DirectorReplayCompressionProfile.Balanced;
         ReplaySampleRate = Data.DirectorReplayMath.NormalizeSampleRate(ReplaySampleRate);
-        ReplayMaxActors = Math.Clamp(ReplayMaxActors, 1, 2048);
+        if (ReplayMaxActors != 0) ReplayMaxActors = Math.Clamp(ReplayMaxActors, 1, 2048);
         ReplaySnapshotRadiusChunks = Math.Clamp(ReplaySnapshotRadiusChunks, 0, 16);
         ReplayOutputDirectory = ReplayOutputDirectory?.Trim().Trim('"') ?? string.Empty;
         ReplayVoiceCaptureRadiusChunks = Math.Clamp(ReplayVoiceCaptureRadiusChunks, 0, 16);

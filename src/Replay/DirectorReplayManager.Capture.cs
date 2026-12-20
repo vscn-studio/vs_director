@@ -152,18 +152,25 @@ internal sealed partial class DirectorReplayManager
         foreach (long id in expiredServerMotionCaptures) serverMotionCaptures.Remove(id);
     }
 
+    private const int TransientPriority = 32;
     private readonly record struct CaptureCandidate(Entity Entity, long Id, int Priority);
 
     // Recheck eligibility on every pass. Items can die and falling blocks can
     // stop rendering without a change to the client's loaded entity table.
     private int RefreshCaptureCandidates()
     {
-        int count = 0;
+        int count = 0, transients = 0, reserveEligible = 0;
+        // With no cap, movement never changes eligibility. Avoid distance
+        // calculations and re-sorts when the player or camera crosses a band.
+        bool unlimited = CaptureMaxActors == DirectorReplayActorSchedulingPolicy.UnlimitedActors;
+        var player = unlimited ? null : game.EntityPlayer?.Pos;
+        var camera = unlimited ? null : controller?.CapturePosition;
         foreach (Entity entity in game.LoadedEntities.Values)
         {
             if (!TryGetRecordingEligibility(entity, out bool ghost)) continue;
-            int priority = (ghost ? 8 : 0) | (entity is EntityPlayer ? 4 : 0)
-                | (IsReusableTransientCaptureEntity(entity) ? 2 : 0) | (entity.IsCreature ? 1 : 0);
+            int priority = CapturePriority(entity, ghost, player, camera);
+            if (priority >= TransientPriority) reserveEligible++;
+            if (priority == TransientPriority) transients++;
             if (count < captureScan.Count)
             {
                 CaptureCandidate previous = captureScan[count];
@@ -198,7 +205,37 @@ internal sealed partial class DirectorReplayManager
             foreach (var candidate in captureScan) recordingLoadedEntityIds.Add(candidate.Id);
             captureOrderDirty = false;
         }
-        return Math.Min(count, Math.Clamp(CaptureMaxActors, 1, 2048));
+        if (unlimited) return count;
+        // Players, workflow actors and transients sort ahead of ordinary actors.
+        // Cut the sorted list once for both pose samples and state checkpoints.
+        int maximum = Math.Clamp(CaptureMaxActors, 1, 2048);
+        int stableLimit = maximum - DirectorReplayActorSchedulingPolicy.ResolveTransientActorReserve(maximum);
+        return Math.Min(Math.Min(count, maximum), Math.Max(reserveEligible, stableLimit + transients));
+    }
+
+    // Rank by coarse distance bands to avoid a re-sort for every small movement.
+    // Mods often represent placed objects as ordinary entities, sometimes even
+    // reporting IsCreature. A distant herd must not crowd them out of the shot.
+    private static int CapturePriority(Entity entity, bool ghost, EntityPos? player,
+        (double X, double Y, double Z, int Dimension)? camera)
+    {
+        if (ghost) return 64;
+        if (entity is EntityPlayer) return 48;
+        if (IsReusableTransientCaptureEntity(entity)) return TransientPriority;
+        if (player is null && camera is null) return entity.IsCreature ? 1 : 0;
+        var pos = entity.Pos;
+        double distance = double.PositiveInfinity;
+        if (player is not null && player.Dimension == pos.Dimension)
+            distance = pos.SquareDistanceTo(player);
+        if (camera is { } view && view.Dimension == pos.Dimension)
+        {
+            double x = pos.X - view.X, y = pos.Y - view.Y, z = pos.Z - view.Z;
+            distance = Math.Min(distance, x * x + y * y + z * z);
+        }
+        int band = distance <= 16 * 16 ? 4 : distance <= 32 * 32 ? 3
+            : distance <= 64 * 64 ? 2 : distance <= 96 * 96 ? 1 : 0;
+        int prop = band > 0 && entity is not EntityAgent ? 2 : 0;
+        return band * 4 + prop + (entity.IsCreature ? 1 : 0);
     }
 
     private void ClearCaptureCandidates()

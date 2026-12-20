@@ -479,7 +479,7 @@ public sealed class DirectorOffscreenMultiViewRenderer : IDisposable
                     entity.Pos.X,
                     entity.Pos.InternalY,
                     entity.Pos.Z,
-                    Math.Max(entity.FrustumSphereRadius, Math.Abs(dy) < 1d ? 1d : entity.FrustumSphereRadius));
+                    DirectorOffscreenEntityBounds.GetFrustumRadius(entity, dy));
             entity.IsRendered = visible;
             if (visible)
             {

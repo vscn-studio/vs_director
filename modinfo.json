@@ -8,7 +8,7 @@
     "HansJack",
     "HanosThePlacid"
   ],
-  "version": "1.0.4-pre.9",
+  "version": "1.0.4-pre.10",
   "side": "universal",
   "requiredOnServer": false,
   "dependencies": {
