@@ -4,6 +4,42 @@
 
 Versions follow `modinfo.json`, newest first. Each date marks the commit that first set that version. Each link compares the version with its predecessor. The earliest version links to the initial commit. Changes tested under an existing version number appear in the next version that includes them.
 
+## 1.0.4-pre.10 · 2026-12-21
+
+[1.0.4-pre.9 → 1.0.4-pre.10 · 8c3a842...ef8c4f2](https://github.com/vscn-studio/vs_director/compare/8c3a842f9aefd8cee777f16d5881d387f07a427c...ef8c4f2193692aa21fb90b856e6b0b71f04c03aa)
+
+**贡献者 / Contributors** · [@TGU-HansJack](https://github.com/TGU-HansJack)
+
+**中文**
+
+- 将“同时录制实体上限”设为 **0**，可录制客户端已加载且符合条件的全部实体，包括远处实体。默认上限仍为 256。启用上限时，录制会优先考虑玩家和当前机位附近的道具。取消上限可能降低帧率并增大回放文件。
+- 回放会跟随录制时的日期和时间。要让昼夜或四季平滑变化，在“天气与环境”的两个相邻关键帧上都开启对应的覆盖选项，再在前一帧将“时间与季节插值”设为“线性”。时间从 00:00 到 24:00 可演示一整天，季节进度从 0 到 1 可演示一整年。
+- 回放跳转时同步刷新阳光亮度和日落颜色。调整雾、云密度或全亮设置时保留游戏刚更新的环境光，减少天空颜色和云层亮度突变。
+- 修复长按右键连续采集树脂时多处树脂在回放中一起消失、活板门打开后门板消失的问题。
+- 改进 Chinese Farming 推车位置和 Billposting 羊皮纸文字的回放显示。旧回放中缺失的实体轨道需要重新录制。
+- 改进离屏画面中 Carry On 手持和背负物品的显示，修正骑乘时手推车贴在镜头上方的问题，减少大型车辆在画面边缘提前消失的情况。
+
+**English**
+
+- Set **Recording actor limit** to **0** to record all eligible entities loaded by the client, including distant ones. The default remains 256. With a limit, capture prioritizes players and props near the player or active camera. Removing the limit can lower frame rates and increase replay size.
+- Playback follows the recorded date and time. For a smooth transition, enable the same time or season override on two adjacent **Weather and environment** keyframes and set **Time and season interpolation** to **Linear** on the first. Use 00:00 to 24:00 for a full day or season progress 0 to 1 for a full year.
+- Seeking now refreshes sunlight and sunset colors together. Fog, cloud density and full-bright overrides preserve the game’s latest ambient lighting to reduce sudden changes in sky color and cloud brightness.
+- Fixed resin deposits disappearing all at once during playback of a continuous harvest and trapdoor panels disappearing when opened.
+- Improved playback of Chinese Farming cart positions and Billposting parchment text. A new recording is needed for entity tracks missing from older replays.
+- Improved offscreen rendering of items held or worn on the back with Carry On. Corrected carts appearing above the camera while mounted and reduced premature clipping of large vehicles at the edge of the frame.
+
+<details>
+<summary>提交明细 / Commit details · 4 commits</summary>
+
+| 提交 / Commit | 作者 / Author | 改动 | Change |
+| --- | --- | --- | --- |
+| [`e146506`](https://github.com/vscn-studio/vs_director/commit/e146506f81377045b92fb6df761bdfe1c36199f1) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 补录 pre.1 至 pre.9 的中英文更新日志 | Documented pre.1 through pre.9 in Chinese and English |
+| [`9ad2c75`](https://github.com/vscn-studio/vs_director/commit/9ad2c7540c448f1699d7de11139c52fa595b0de8) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 添加相邻版本间的完整改动对比链接 | Linked each release to the full comparison with its predecessor |
+| [`3904059`](https://github.com/vscn-studio/vs_director/commit/3904059533bd08e02a352bad2c48e2b4f88b650f) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 为更新日志补充贡献者、提交和已合并的拉取请求链接 | Credited contributors and linked individual commits and merged pull requests |
+| [`ef8c4f2`](https://github.com/vscn-studio/vs_director/commit/ef8c4f2193692aa21fb90b856e6b0b71f04c03aa) | [@TGU-HansJack](https://github.com/TGU-HansJack) | 新增不限实体数量选项和时间、季节插值，改进回放还原、天空光照与离屏渲染 | Added uncapped entity recording and time and season interpolation, and improved replay fidelity, sky lighting and offscreen rendering |
+
+</details>
+
 ## 1.0.4-pre.9 · 2026-12-20
 
 [1.0.4-pre.8 → 1.0.4-pre.9 · f8f0149...8c3a842](https://github.com/vscn-studio/vs_director/compare/f8f014915162fbcef6d9d77eca045c0f7988076c...8c3a842f9aefd8cee777f16d5881d387f07a427c)
